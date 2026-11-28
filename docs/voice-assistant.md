@@ -26,7 +26,9 @@ and web questions on its own, and everything else through the
 Also built in:
 
 - **Timers and alarms** — "set a pasta timer for 10 minutes", "wake me up at
-  7:30", "cancel my alarm". They survive restarts; one that went off during a
+  7:30", "cancel my alarm", "how much time is left?". Questions about running
+  timers are answered straight from them; house alarms ("when did I last test
+  the smoke alarm") go to Andy Mann, not the timers. They survive restarts; one that went off during a
   restart is announced late instead of lost.
 - **Music** — free internet radio ("play some jazz", "louder", "stop") and
   AirPlay from your phone. The music turns down as soon as you say "Hey

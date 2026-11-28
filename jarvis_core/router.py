@@ -269,10 +269,35 @@ ALARM_SET_TRIGGERS = [
 # "cancel the dentist appointment" is not treated as a timer command.
 TIMER_CANCEL_VERBS = ["cancel", "stop", "delete", "clear", "turn off"]
 TIMER_NOUNS = ["timer", "timers", "alarm", "alarms"]
+# Alarms that are part of the house, not Jarvis's: never timer requests
+# ("when did I last test the smoke alarm" is home maintenance)
+HOUSE_ALARMS = [
+    "smoke alarm", "smoke alarms", "fire alarm", "fire alarms", "carbon monoxide",
+    "co alarm", "security alarm", "house alarm", "burglar alarm", "car alarm",
+    "alarm system", "alarm company", "alarm panel", "alarm code", "alarm battery",
+    "alarm batteries"
+]
  
 TIMER_LIST_TRIGGERS = [
     "what timers", "active timers", "list timers",
     "do i have any timers", "timers running"
+]
+# A question about a running timer/alarm ("how long on the pizza timer?",
+# "is the timer still running?", "when does my alarm go off?") is answered
+# from timer_manager in code. Needs a timer/alarm noun and one of these, and
+# no number (a number means it's being set: "a 10 minute timer").
+TIMER_STATUS_CUES = [
+    "how long", "how much", "left", "remaining", "still", "running", "going",
+    "when", "what", "which", "any", "is there", "are there", "is it", "do i have",
+    "check", "status"
+]
+# The same questions without "timer" ("how much time is left?") — only while
+# a timer or alarm is running, so they don't hijack "how much time is left in
+# the game?" otherwise
+TIMER_STATUS_PHRASES = [
+    "how much time is left", "how much time left", "how much time remaining",
+    "how much time do we have", "how much time do i have", "how long is left",
+    "how long left", "how much longer", "time left", "time remaining", "how long to go"
 ]
 
 # Music — keyword rules only, so "stop" or "louder" is instant (no Claude call)
@@ -483,11 +508,43 @@ def _is_timer_set(text):
 def _is_alarm_set(text):
     return _contains(text, ALARM_SET_TRIGGERS)
  
+def _is_house_alarm(text):
+    return _contains(text, HOUSE_ALARMS) or _contains(text, MAINTENANCE_TRIGGERS)
+
+
 def _is_timer_cancel(text):
-    return _contains(text, TIMER_CANCEL_VERBS) and _contains(text, TIMER_NOUNS)
+    return (_contains(text, TIMER_CANCEL_VERBS) and _contains(text, TIMER_NOUNS)
+            and not _is_house_alarm(text))
  
 def _is_timer_list(text):
     return _contains(text, TIMER_LIST_TRIGGERS)
+
+
+def _timers_running():
+    """Is any timer or alarm set? (Only the voice loop holds timers.)"""
+    try:
+        return bool(_timers()._timers)
+    except Exception:
+        return False
+
+
+def _mentions_timer(text):
+    """Names a timer or alarm, and isn't a shopping or to-do item ("add an
+    egg timer to the list", "remind me to fix the alarm")."""
+    return (_contains(text, TIMER_NOUNS)
+            and not _is_house_alarm(text)
+            and not _contains(text, SHOPPING_WRITE_TRIGGERS)
+            and not _contains(text, TASK_WRITE_TRIGGERS))
+
+
+def _is_timer_status(text):
+    """A question about timers already running, answered without Claude."""
+    t = _normalize(text)
+    if _is_timer_set(t) or _is_alarm_set(t) or _is_timer_cancel(t) or re.search(r"\d", t):
+        return False
+    if _mentions_timer(t):
+        return _is_timer_list(t) or _contains(t, TIMER_STATUS_CUES)
+    return _contains(t, TIMER_STATUS_PHRASES) and _timers_running()
  
 def _music_intent(text):
     """(action, query) for a music command, else None. Actions: play, resume,
@@ -526,7 +583,9 @@ def _is_timer_request(text):
         _is_timer_set(text),
         _is_alarm_set(text),
         _is_timer_cancel(text),
-        _is_timer_list(text)
+        _is_timer_list(text),
+        _is_timer_status(text),
+        _mentions_timer(text),     # e.g. "a 10 minute pasta timer": the parser decides
     ])
 
 
@@ -805,6 +864,7 @@ def _parse_timer_intent(text: str) -> dict:
         "- set_timer: for duration-based ('in 20 minutes', 'for 1 hour'); seconds = total seconds\n"
         "- set_alarm: for a specific clock time ('at 7pm', 'at 7:30'); alarm_time = 24-hour HH:MM\n"
         "- name: extract from request ('pizza timer' → 'pizza', 'pasta timer for 10 min' → 'pasta'), default 'timer'\n"
+        "- list: asking which timers or alarms are set, or how much time is left on one\n"
         "- 'half an hour' = 1800, 'quarter hour' = 900\n\n"
         f"Request: \"{text}\""
     )
@@ -832,6 +892,9 @@ def _handle_timer(text: str) -> str:
     """Handle all timer/alarm/time requests (voice only). Returns spoken response."""
     try:
         timer_manager = _timers()
+        # "How much time is left?" — straight from the running timers
+        if _is_timer_status(text):
+            return timer_manager.list_timers()
         intent = _parse_timer_intent(text)
         action = intent.get("action")
  

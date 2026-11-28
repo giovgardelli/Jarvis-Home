@@ -51,6 +51,20 @@ CASES = {
     "cancel the pizza timer": "timer",
     "stop all alarms": "timer",
     "set a timer for 10 minutes": "timer",
+    # questions about running timers (2026-11-28: "how much time is left" went
+    # to Claude, which can't see timers, and said none was running)
+    "how much time is left on the timer": "timer",
+    "how long on the pizza timer": "timer",
+    "is the timer still running": "timer",
+    "when does my alarm go off": "timer",
+    "what alarms do I have": "timer",
+    "a 10 minute pasta timer": "timer",
+    # house alarms are not Jarvis's alarms
+    "when did I last test the smoke alarm": "haiku",
+    "turn off the smoke alarm": "haiku",
+    "the alarm company is coming at 3": "haiku",
+    "is the security alarm on": "haiku",
+    "add an egg timer to the shopping list": "shawn_ping",
     "what time is it": "timer",
     # music: keyword rules, voice only
     "play some jazz": "music:play",
