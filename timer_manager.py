@@ -183,11 +183,15 @@ def cancel_all() -> str:
     return "No active timers to cancel."
 
 
+NO_TIMERS = "There's no timer running."
+
+
 def list_timers() -> str:
-    """List all active timers. Returns response string."""
+    """What's running, as a spoken sentence: "The pasta timer has 9 minutes
+    and 59 seconds left." / "Your alarm is set for 7:30 AM." """
     with _lock:
         if not _timers:
-            return "No active timers."
+            return NO_TIMERS
         lines = []
         now = time.time()
         for name, entry in _timers.items():
@@ -196,7 +200,8 @@ def list_timers() -> str:
                 continue
             if entry["type"] == "alarm":
                 target_dt = datetime.fromtimestamp(entry["end_time"], PT)
-                lines.append(f"{name.title()}: alarm at {target_dt.strftime('%-I:%M %p')}")
+                label = "your alarm" if name == "alarm" else f"the {name} alarm"
+                lines.append(f"{label} is set for {target_dt.strftime('%-I:%M %p')}")
             else:
                 hours = remaining // 3600
                 mins = (remaining % 3600) // 60
@@ -208,10 +213,13 @@ def list_timers() -> str:
                     parts.append(f"{mins} minute{'s' if mins != 1 else ''}")
                 if secs > 0 and hours == 0:
                     parts.append(f"{secs} second{'s' if secs != 1 else ''}")
-                lines.append(f"{name.title()}: {' and '.join(parts)} remaining")
+                label = "your timer" if name == "timer" else f"the {name} timer"
+                lines.append(f"{label} has {' and '.join(parts)} left")
     if not lines:
-        return "No active timers."
-    return "Active timers: " + ", ".join(lines) + "."
+        return NO_TIMERS
+    if len(lines) == 1:
+        return lines[0][0].upper() + lines[0][1:] + "."
+    return f"You have {len(lines)} timers: " + ", ".join(lines[:-1]) + " and " + lines[-1] + "."
 
 
 def get_current_time() -> str:
