@@ -1,5 +1,6 @@
 """Voice loop (jarvis-pi.py): recovery from failures, wake word samples,
 routing overlapping the ack, and the audio sent to voice ID."""
+import contextlib
 import io
 import os
 import shutil
@@ -72,7 +73,8 @@ class MainLoopRecovery(unittest.TestCase):
         samples_dir = tempfile.mkdtemp()
         events = []
         # per-chunk wake scores: near-miss event, failed command, mic error, good command, 2 near-misses
-        scores = [0.1, 0.35, 0.5, 0.4, 0.1, 0.7, 0.1, "OSERR", 0.1, 0.8, 0.1, 0.4, 0.1, 0.45, 0.1, "STOP"]
+        # (a wake is only trusted 2 chunks = "2 s" after a reset: WAKE_SETTLE_SECONDS)
+        scores = [0.1, 0.35, 0.5, 0.4, 0.1, 0.7, 0.1, "OSERR", 0.1, 0.1, 0.8, 0.1, 0.4, 0.1, 0.45, 0.1, "STOP"]
 
         class Stream:
             def read(self, n, exception_on_overflow=True):
@@ -135,6 +137,64 @@ class MainLoopRecovery(unittest.TestCase):
         kept = os.listdir(samples_dir)
         self.assertEqual(len(kept), 3, "one sample per event, capped")
         shutil.rmtree(samples_dir)
+
+
+class WakeWordSettling(unittest.TestCase):
+    """After Jarvis speaks the wake word model is reset, and for ~2 s its window
+    still holds placeholder audio: a wake then is logged and ignored. Both
+    false wakes have been seen moments after a reply."""
+
+    def test_wake_right_after_a_reply_is_ignored(self):
+        jp = voice_loop()
+        keys = ("Model", "wakeword_model_path", "find_audio_device", "_open_stream", "_handle_command",
+                "SAMPLE_RATE", "CHUNK", "WAKE_SETTLE_SECONDS", "WAKEWORD_SAMPLES_DIR", "timer_manager",
+                "music_player", "_save_wakeword_sample")
+        saved = {k: getattr(jp, k) for k in keys}
+        # 1 chunk = "1 s". Startup settles 2 chunks, then: a real wake → reply →
+        # a false wake one chunk later (ignored) → a real wake once settled
+        scores = [0.1, 0.1, 0.9, 0.1, 0.95, 0.1, 0.1, 0.85, "STOP"]
+        commands, samples = [], []
+
+        class Stream:
+            def read(self, n, exception_on_overflow=True):
+                if scores and scores[0] == "STOP":
+                    raise KeyboardInterrupt
+                return b"\x00" * 4096
+
+            def stop_stream(self):
+                pass
+
+            def close(self):
+                pass
+
+        class WakeModel:
+            def __init__(self, **k):
+                pass
+
+            def predict(self, audio):
+                return {"hey_jarvis": scores.pop(0)}
+
+            def reset(self):
+                pass
+        try:
+            jp.Model, jp.wakeword_model_path = WakeModel, lambda: "hey_jarvis.onnx"
+            jp.find_audio_device = lambda name: 3
+            jp._open_stream = lambda p, d: Stream()
+            jp._handle_command = lambda p, device, t0: commands.append(len(scores))
+            jp.SAMPLE_RATE = jp.CHUNK = 1024
+            jp.WAKE_SETTLE_SECONDS = 2.1
+            jp.WAKEWORD_SAMPLES_DIR = tempfile.mkdtemp()
+            jp._save_wakeword_sample = lambda score, frames: samples.append(score)
+            jp.timer_manager = types.SimpleNamespace(init=lambda **k: None)
+            jp.music_player = types.SimpleNamespace(init=lambda: None, duck=lambda: None, unduck=lambda: None)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                jp.main()
+        finally:
+            for k, v in saved.items():
+                setattr(jp, k, v)
+        self.assertEqual(len(commands), 2, "the 0.95 one chunk after the reply was not a command")
+        self.assertIn("[WW] 0.95 ignored", out.getvalue())
+        self.assertIn(0.95, samples, "the ignored wake's audio is still saved, to check it later")
 
 
 class CommandFlow(unittest.TestCase):
@@ -248,6 +308,37 @@ class Acks(unittest.TestCase):
             if saved is not None:
                 os.environ["JARVIS_ACKS"] = saved
             importlib.reload(config)
+
+
+class OverheardSpeech(unittest.TestCase):
+    def test_ignored_request_gets_no_reply_no_memory_no_window(self):
+        jp = voice_loop()
+        log = []
+        patches = {
+            "record_command": lambda *a, **k: log.append("record") or b"\x00\x00" * 64,
+            "prepare_audio": lambda raw: (b"stt", b"id"),
+            "transcribe": lambda wav: "Put it next to the other box.",
+            "identify_speaker_voice": lambda wav: {"status": "disabled", "speaker": None, "score": 0.0},
+            "router_route": lambda **k: {"response_text": "", "full_response": None,
+                                         "force_text": False, "ignored": True},
+            "play_ack": lambda: None,
+            "speak": lambda t: log.append(f"speak: {t}"),
+            "_record_for_memory": lambda *a: log.append("memory"),
+        }
+        saved = {k: getattr(jp, k) for k in patches}
+        saved_state = (list(jp.conversation_history), jp.last_full_response)
+        jp.__dict__.update(patches)
+        jp.last_full_response = "the earlier answer"
+        try:
+            jp._handle_command(None, None, time.time())
+            history, last_full = list(jp.conversation_history), jp.last_full_response
+        finally:
+            jp.__dict__.update(saved)
+            jp.conversation_history[:] = saved_state[0]
+            jp.last_full_response = saved_state[1]
+        self.assertEqual(log, ["record"], "nothing spoken, nothing remembered, no follow-up recording")
+        self.assertEqual(history, saved_state[0])
+        self.assertEqual(last_full, "the earlier answer", '"tell me more" still refers to the last real answer')
 
 
 class VoiceIdSwitch(unittest.TestCase):

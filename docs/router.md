@@ -18,6 +18,8 @@ request
   ├─ unambiguous shortcut (shopping, flights,
   │   thermostat)                             → that agent, no AI call
   └─ everything else                          → Claude Haiku picks the agent
+                                                (by voice it can also say "not meant
+                                                for me": overheard talk gets no reply)
 ```
 
 - **Keyword shortcuts** are whole-word matches (`"land"` matches "when do I
@@ -54,7 +56,9 @@ request
 - **Numbered brief** — the morning brief numbers this week's tasks in code and
   remembers which list each came from, so "1 is done" (or just "1 3") is
   ticked off on the right list without a routing call. Only today's numbers
-  count; a number that isn't in the brief is treated as a normal request.
+  count; a number that isn't in the brief is treated as a normal request. By
+  voice the words must also say it's done ("3 is done", "mark 3 done"): a
+  bare "three" could be overheard conversation, so it ticks nothing off.
 - **Task hints** — "I cleaned the gutters": if that task appears in today's
   morning-brief list for one agent, Haiku is told so, and if the first agent
   can't find it, the router retries on the other.

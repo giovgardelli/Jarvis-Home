@@ -95,6 +95,25 @@ class TickOff(unittest.TestCase):
         self.assertEqual(self.say("1 done"), "Hello.")
         self.assertEqual(self.sent, [])
 
+    def test_by_voice_a_bare_number_ticks_nothing(self):
+        # overheard after a false wake: "three", "I did two", "Mark two"
+        for text in ("3", "three", "1 3", "mark 2", "I did 2", "number 2"):
+            out = self.r.route(text, "gio", channel="voice")["response_text"]
+            self.assertEqual(out, "Hello.", text)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(any(i["done"] for i in self.r.state.get_brief_items("gio")["items"]))
+
+    def test_by_voice_saying_done_ticks_it_off(self):
+        out = self.r.route("Two is done.", "gio", channel="voice")["response_text"]
+        self.assertEqual(out, "✅ Done: #2 Replace the HVAC filter.")
+        self.r.route("mark 1 and 3 as finished", "gio", channel="voice")
+        self.assertEqual([s[1] for s in self.sent],
+                         ["Mark Replace the HVAC filter as done",
+                          "Mark these as done: Call the electrician; Book the vet"])
+
+    def test_typed_a_bare_number_is_enough(self):
+        self.assertEqual(self.say("2"), "✅ Done: #2 Replace the HVAC filter.")
+
     def test_unknown_voice_asks_whose_list_first(self):
         out = self.r.route("one is done", None, channel="voice", voice_mode=True)
         self.assertEqual(out["response_text"], self.r.OWNER_QUESTION)

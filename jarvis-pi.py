@@ -59,6 +59,13 @@ WAKEWORD_SAMPLES_DIR = home_path("wakeword_samples")
 WAKEWORD_LOG_THRESHOLD = 0.3
 WAKEWORD_BUFFER_SECONDS = 2.5
 WAKEWORD_MAX_SAMPLES = 500   # oldest samples are deleted beyond this
+WAKEWORD_THRESHOLD = 0.6
+# After a reset the wake word model's ~2 s window is filled with placeholder
+# audio (openwakeword fills it with random noise), so its scores are unreliable
+# until it has heard ~2 s of real sound. Wakes in that time are logged and
+# ignored. False wakes have been seen moments after Jarvis spoke.
+# JARVIS_WAKE_SETTLE=0 turns it off.
+WAKE_SETTLE_SECONDS = float(os.environ.get("JARVIS_WAKE_SETTLE", "2.1"))
 VOICE_RESPONSES_DIR = home_path("voice_responses")
 ERROR_AUDIO_PATH = os.path.join(VOICE_RESPONSES_DIR, "error.mp3")
  
@@ -456,14 +463,16 @@ def _to_mono(data: bytes) -> np.ndarray:
 def _resume_listening(p, device, oww_model):
     """Reopen the mic and get the wake word model ready for the next command.
 
-    reset() clears the model's internal buffers (which still hold the last
-    "Hey Jarvis"), so a short warm-up replaces the old 2-second flush during
-    which Jarvis was deaf. Falls back to the 2s flush on openwakeword
-    versions without reset()."""
+    reset() clears the model's buffers (which still hold the last "Hey
+    Jarvis"), but refills them with placeholder audio, so the main loop
+    doesn't trust a wake word until the model has heard real sound for
+    WAKE_SETTLE_SECONDS — it still listens meanwhile, and logs what it
+    ignores. Falls back to a 2s flush on openwakeword versions without
+    reset()."""
     stream = _open_stream(p, device)
     if hasattr(oww_model, "reset"):
         oww_model.reset()
-        flush_seconds = 0.3
+        flush_seconds = 0
     else:
         flush_seconds = 2
     for _ in range(int(SAMPLE_RATE / CHUNK * flush_seconds)):
@@ -595,6 +604,12 @@ def _handle_command_inner(p, audio_device, t0, shadow):
         _play_gate(result["gate"], result.get("response_text", ""))
         return
 
+    # Overheard speech, not meant for Jarvis: say nothing, remember nothing,
+    # and no follow-up window
+    if result.get("ignored"):
+        print(f"[Ignored] Not directed at Jarvis: {transcript!r}", flush=True)
+        return
+
     response_text = result.get("response_text", "")
     full_response = result.get("full_response", response_text)
     print(f"[Jarvis response]: {response_text[:150]}", flush=True)
@@ -652,6 +667,9 @@ def _handle_command_inner(p, audio_device, t0, shadow):
                 )
                 if followup_result.get("gate"):
                     _play_gate(followup_result["gate"], followup_result.get("response_text", ""))
+                    return
+                if followup_result.get("ignored"):
+                    print(f"[Follow-up] Not directed at Jarvis: {followup_transcript!r}", flush=True)
                     return
                 followup_response = followup_result.get("response_text", "")
                 if followup_response:
@@ -777,6 +795,8 @@ def main():
     led.listening()
 
     ww_peak = None  # (score, frames) at the highest score of the current wake event
+    settle_chunks = int(SAMPLE_RATE / CHUNK * WAKE_SETTLE_SECONDS)
+    settling = settle_chunks  # chunks left before a wake word is trusted (model just reset)
 
     try:
         while True:
@@ -785,6 +805,7 @@ def main():
             except OSError as e:
                 print(f"[Audio] Read error: {e}", flush=True)
                 stream, audio_device = _reopen_audio(p, oww_model, stream)
+                settling = settle_chunks
                 continue
 
             # LED quiet hours: lights go dark at 10pm and come back at 7am.
@@ -804,6 +825,8 @@ def main():
 
             prediction = oww_model.predict(audio_mono)
             score = list(prediction.values())[0]
+            just_reset = settling > 0
+            settling = max(0, settling - 1)
 
             # Keep one sample per wake event: the audio at its peak score,
             # saved once the score drops back (or the wake word fires)
@@ -816,7 +839,10 @@ def main():
                 _save_wakeword_sample(*ww_peak)
                 ww_peak = None
 
-            if score > 0.6:
+            if score > WAKEWORD_THRESHOLD and just_reset:
+                # its sample is still saved once the score drops back
+                print(f"[WW] {score:.2f} ignored — wake word model still settling after a reset", flush=True)
+            elif score > WAKEWORD_THRESHOLD:
                 print(f"Wake word detected ({score:.2f})", flush=True)
                 if ww_peak is not None:
                     _save_wakeword_sample(*ww_peak)
@@ -846,6 +872,7 @@ def main():
                     print(f"[Audio] Resume failed: {e}", flush=True)
                     stream, audio_device = _reopen_audio(p, oww_model)
                     led.listening()
+                settling = settle_chunks
     except KeyboardInterrupt:
         print("Stopping...", flush=True)
         led.off()

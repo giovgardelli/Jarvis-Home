@@ -200,12 +200,15 @@ def _nullable(json_type):
     return {"anyOf": [{"type": json_type}, {"type": "null"}]}
 
 
-def _routing_schema():
+def _routing_schema(allow_ignore=False):
+    """allow_ignore: by voice, "ignore" is also a destination — overheard
+    speech that isn't meant for Jarvis gets no reply at all."""
     return {
         "type": "object",
         "properties": {
             # Only real destinations can come back — no "agent not found"
-            "agent": {"type": "string", "enum": agent_ids() + ["gemini_search", "jarvis"]},
+            "agent": {"type": "string", "enum": agent_ids() + ["gemini_search", "jarvis"]
+                      + (["ignore"] if allow_ignore else [])},
             "intent": {"type": "string"},
             "direct_response": _nullable("string"),
         },
@@ -652,6 +655,15 @@ BRIEF_DONE_RE = re.compile(
     r"(?: (?:is|are|as|was|were|has been|have been))?(?: (?:done|complete|completed|finished|off))?")
 
 
+# By voice, a number on its own is what an overheard conversation sounds like
+# ("…and then three"), so the words must also say it's done
+BRIEF_DONE_WORDS = ["done", "complete", "completed", "finished", "tick off", "check off", "cross off"]
+
+
+def _says_done(text):
+    return _contains(text, BRIEF_DONE_WORDS)
+
+
 NUMBER_WORDS = {w: str(n) for n, w in enumerate(
     ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"], start=1)}
 
@@ -812,7 +824,22 @@ def _truncate_for_voice(text, speaker):
 
 # ── Routing prompt ────────────────────────────────────────────────────────────
 
-def _build_routing_prompt(text, speaker, history, voice_mode=False, task_hint=None, facts=None):
+# By voice the microphone is in a shared room, and a false wake word or the
+# window after a question can catch other people talking. Those must get no
+# reply: answering overheard chatter is what makes Jarvis seem confused.
+IGNORE_RULE = (
+    "This was heard by a microphone in a shared room. Route to 'ignore' (direct_response null) "
+    "ONLY when the text is clearly not meant for Jarvis: gibberish, a fragment that asks for "
+    "nothing, or part of a conversation between other people that was overheard (e.g. "
+    "\"so then she said the blue one was cheaper\", \"put it next to the other box\"). Never ignore "
+    "anything that could be a request or a question for Jarvis, and never ignore a short reply "
+    "that continues the conversation above (\"and then?\", \"yes\", \"the second one\"). "
+    "When unsure, don't ignore.\n"
+)
+
+
+def _build_routing_prompt(text, speaker, history, voice_mode=False, task_hint=None, facts=None,
+                          allow_ignore=False):
     agents_list = routing_lines() + (
         "\n- gemini_search: general knowledge, current events, news, sports, recipes, how-to, "
         "or any factual question not handled by the agents above")
@@ -842,6 +869,7 @@ def _build_routing_prompt(text, speaker, history, voice_mode=False, task_hint=No
         "questions about the household answered by the facts above.\n"
         "Route to 'gemini_search' for general knowledge or current events questions.\n"
         "For everything else pick the most specific agent.\n"
+        + (IGNORE_RULE if allow_ignore else "")
         + ("If agent is 'jarvis', write direct_response as one or two natural spoken sentences — no markdown. "
            + NO_COURTESY_QUESTION + "\n"
            if voice_mode else "") +
@@ -1192,7 +1220,7 @@ def offline_decision(text):
     return keyword_label(text) or classifier.predict(text)[0] or "unknown"
 
 
-def _route_with_haiku(text, speaker, history, voice_mode, task_hint=None, facts=None):
+def _route_with_haiku(text, speaker, history, voice_mode, task_hint=None, facts=None, allow_ignore=False):
     """Returns (agent_id, intent, direct_response, method)."""
     local_agent = _local_route(text)
     if local_agent:
@@ -1221,15 +1249,16 @@ def _route_with_haiku(text, speaker, history, voice_mode, task_hint=None, facts=
             max_tokens=300,
             messages=[{"role": "user", "content": _build_routing_prompt(
                 text, speaker, history=history, voice_mode=voice_mode, task_hint=task_hint,
-                facts=facts)}],
-            extra_body=llm.fast(_structured(_routing_schema())),
+                facts=facts, allow_ignore=allow_ignore)}],
+            extra_body=llm.fast(_structured(_routing_schema(allow_ignore))),
         )
         routing = json.loads(llm.text(resp))
         agent_name = routing.get("agent") or "jarvis"
         intent = routing.get("intent") or text
         print(f"[Router] Haiku route → {agent_name} ({(time.time()-t_haiku)*1000:.0f}ms)", flush=True)
         _log_routing_decision(text, agent_name, "haiku")
-        if prediction is not None:
+        # Overheard speech isn't a routing decision the classifier is measured on
+        if prediction is not None and agent_name != "ignore":
             _log_router_shadow(text, prediction, agent_name)
         return agent_name, intent, routing.get("direct_response"), "haiku"
     except Exception as e:
@@ -1243,6 +1272,8 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
     """
     Main entry point for both the voice loop and Telegram. Returns:
       {"response_text": str, "full_response": str|None, "force_text": bool}
+    plus "ignored": True when, by voice, the text wasn't meant for Jarvis
+    (overheard conversation): say nothing.
     voice_mode: reply should be spoken (short, no markdown).
     channel:    "voice" (the Pi speaker) or "telegram".
     task_sources: today's per-agent lists from the morning brief; loaded from
@@ -1300,8 +1331,12 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
                 return {"response_text": result["truncated"], "full_response": None, "force_text": False}
             return {"response_text": last_full, "full_response": None, "force_text": False}
 
-        # "1 is done" — a task numbered in today's brief
+        # "1 is done" — a task numbered in today's brief. Typed, "3" is enough;
+        # by voice it must say done ("3 is done"), never a bare "three"
         numbers = _brief_numbers(text)
+        if numbers and channel == "voice" and not _says_done(text):
+            print(f"[Router] {numbers} without 'done' by voice — not ticking off", flush=True)
+            numbers = None
         if numbers:
             items = _todays_brief(speaker)
             if items and all(1 <= n <= len(items) for n in numbers):
@@ -1381,13 +1416,18 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
 
         facts = memory.relevant(text, people)
         agent_id, intent, direct, method = _route_with_haiku(text, speaker, history, voice_mode, task_hint,
-                                                             facts)
+                                                             facts, allow_ignore=(channel == "voice"))
         params = {"original_message": text}
 
         # Never pretend a failed request succeeded
         if agent_id == "error":
             return {"response_text": "Sorry, I didn't manage to process that. Please try again.",
                     "full_response": None, "force_text": False}
+
+        # Not meant for Jarvis (overheard by the speaker's microphone): no reply
+        if agent_id == "ignore":
+            print(f"[Router] Not directed at Jarvis — no reply: {text[:80]!r}", flush=True)
+            return {"response_text": "", "full_response": None, "force_text": False, "ignored": True}
 
         if agent_id == "gemini_search":
             response_text = _search(text, speaker, voice_mode, people)
