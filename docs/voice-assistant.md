@@ -22,6 +22,16 @@ and web questions on its own, and everything else through the
    courtesy questions ("anything else?") it goes straight back to waiting for
    "Hey Jarvis", so it doesn't pick up conversations in the room
    (`expects_reply` in `jarvis_core/voice.py`).
+7. **Overheard speech gets no reply** — if what was heard isn't meant for
+   Jarvis (a false wake or the follow-up window caught other people talking:
+   a fragment, gibberish, a conversation), the router says so and Jarvis stays
+   silent and remembers nothing. Logged as `[Ignored]`. Anything that could be
+   a request still gets an answer.
+8. **Settling after he speaks** — for ~2 s after Jarvis goes back to
+   listening, a wake word is ignored and logged (`[WW] … ignored`): the wake
+   word model has just been reset and needs ~2 s of real sound before its
+   scores mean anything. `JARVIS_WAKE_SETTLE` (seconds) changes it; `0` turns
+   it off. Ignored wakes are still saved to `~/wakeword_samples/`.
 
 Also built in:
 
@@ -57,7 +67,8 @@ Setup: [setup.md](setup.md) steps 2, 5 and 8. Keys: `ANTHROPIC_API_KEY`,
 
 | Want | Change |
 |---|---|
-| Fewer false wakes (TV) | Raise `score > 0.6` in `jarvis-pi.py` |
+| Fewer false wakes (TV) | Raise `WAKEWORD_THRESHOLD` (0.6) in `jarvis-pi.py` |
+| False wakes right after he speaks | Raise `JARVIS_WAKE_SETTLE` (default 2.1 s) |
 | It cuts you off mid-sentence | Raise `SILENCE_DURATION` in `record_command()` |
 | Quiet mic / far away | The 3x boost in `prepare_audio()` (re-enroll voice ID if you change it) |
 | Better recognition of your words | Add to the `keyterm` list in `transcribe()`; names come from `household.json` |

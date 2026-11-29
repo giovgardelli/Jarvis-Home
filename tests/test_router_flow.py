@@ -74,6 +74,16 @@ class RouteFlow(RouteFlowBase):
         self.use(FakeClaude(route={"agent": "jarvis", "intent": "greet", "params": {}, "direct_response": "Good evening, Gio."}))
         self.assertEqual(self.r.route("hey how are you doing", "gio")["response_text"], "Good evening, Gio.")
 
+    def test_overheard_speech_gets_no_reply(self):
+        # a false wake catches a piece of the room's conversation: no reply
+        fake = self.use(FakeClaude(route={"agent": "ignore", "intent": "overheard", "direct_response": None}))
+        out = self.r.route("So then she said the blue one was cheaper", "gio")
+        self.assertEqual((out["response_text"], out.get("ignored")), ("", True))
+        self.assertEqual(self.dispatched, [], "no agent is asked")
+        prompt = fake.requests[0]["messages"][0]["content"]
+        self.assertIn("Route to 'ignore'", prompt)
+        self.assertIn("When unsure, don't ignore", prompt)
+
     def test_haiku_can_pick_web_search(self):
         self.use(FakeClaude(route={"agent": "gemini_search", "intent": "q", "params": {}, "direct_response": None}))
         self.assertEqual(self.r.route("what is the capital of France", "gio")["response_text"],
@@ -147,7 +157,13 @@ class StructuredOutputs(unittest.TestCase):
         self.r.route("hello there jarvis", "gio")
         fmt = fake.requests[0]["extra_body"]["output_config"]["format"]
         self.assertEqual(fmt["type"], "json_schema")
+        # by voice, overheard speech can also be ignored; a Telegram message never is
+        self.assertEqual(fmt["schema"]["properties"]["agent"]["enum"],
+                         agent_ids() + ["gemini_search", "jarvis", "ignore"])
+        self.r.route("hello there jarvis", "gio", voice_mode=False, channel="telegram")
+        fmt = fake.requests[1]["extra_body"]["output_config"]["format"]
         self.assertEqual(fmt["schema"]["properties"]["agent"]["enum"], agent_ids() + ["gemini_search", "jarvis"])
+        self.assertNotIn("shared room", fake.requests[1]["messages"][0]["content"])
 
     def test_alarm_time_resolves_to_next_occurrence(self):
         from datetime import datetime

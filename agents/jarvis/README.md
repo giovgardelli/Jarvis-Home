@@ -10,7 +10,8 @@ Runs as the user service `jarvis-jarvis` (`pi_run.py`). It:
   summary, and keeps a short spoken version for the Pi to fetch. The tasks
   it shows (the top 2–3 plus key home maintenance) are **numbered** (`#1`,
   `#2`…); reply "1 done" or "mark 2 and 3 done" to tick them off on the
-  right list (to-do or home maintenance);
+  right list (to-do or home maintenance). By voice, say "done" too ("Hey
+  Jarvis, one is done"): a bare number on its own isn't enough there;
 - runs the **Google auth check** (6:30am) and the **model check**
   (6:40am, every 14 days — `model_watch.py`);
 - runs the **household memory** learning at 3:30am; new facts appear at the end

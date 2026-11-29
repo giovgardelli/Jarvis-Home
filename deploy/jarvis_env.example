@@ -45,6 +45,9 @@ GEMINI_API_KEY=               # web-search answers (also used by the model check
 # "On it" clip while a request is routed (~/acks/) — off by default
 # JARVIS_ACKS=off
 
+# Seconds after Jarvis speaks before a wake word is trusted (0 = off)
+# JARVIS_WAKE_SETTLE=2.1
+
 # Voice ID (who is speaking) — off by default; see docs/voice-id.md
 # VOICE_ID_ENABLED=false
 # VOICE_ID_CONFIRMED=0.78
