@@ -44,7 +44,8 @@ USE_CASE = (
 
 
 def find_models_in_use():
-    """{provider: sorted model IDs} from the repo's Python files."""
+    """{provider: sorted model IDs} from the repo's Python files. A model chosen
+    in the settings counts instead of the default written in the code."""
     files = glob.glob(os.path.join(REPO_ROOT, "*.py")) + \
         glob.glob(os.path.join(REPO_ROOT, "jarvis_core", "*.py")) + \
         glob.glob(os.path.join(REPO_ROOT, "agents", "*", "*.py"))
@@ -59,6 +60,9 @@ def find_models_in_use():
         for name, pattern in MODEL_PATTERNS.items():
             for m in pattern.finditer(text):
                 found[name].add((m.group(1) if m.groups() else m.group(0)).rstrip(".-"))
+    for name, setting in (("Anthropic (Claude)", "CLAUDE_MODEL"), ("Google (Gemini)", "GEMINI_MODEL")):
+        if os.environ.get(setting):
+            found[name] = {os.environ[setting].strip()}
     return {name: sorted(ids) for name, ids in found.items() if ids}
 
 

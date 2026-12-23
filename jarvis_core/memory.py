@@ -151,8 +151,11 @@ def is_secret(text):
 # ── Recording exchanges (the inbox) ───────────────────────────────────────────
 
 def record_exchange(user_text, reply, channel, speaker=None):
-    """Queue one exchange for tonight's learning. Never raises."""
+    """Queue one exchange for tonight's learning, unless it holds a password
+    or code. Never raises."""
     if not ENABLED or not (user_text or "").strip() or is_command(user_text):
+        return
+    if is_secret(user_text) or is_secret(reply):
         return
     try:
         _run("INSERT INTO memory_inbox (ts, channel, speaker, user_text, reply) VALUES (?,?,?,?,?)",
@@ -220,7 +223,11 @@ LIST = ("what do you remember", "what do you know", "what have you learned", "wh
         "show me your memory", "list your memories", "tell me everything you know",
         "tell me what you know", "tell me what you remember", "everything you know",
         "what's in your memory", "what is in your memory")
-FORGET_ALL = ("forget everything", "erase your memory", "wipe your memory", "clear your memory")
+# Deletes the whole memory for good, so it must be the whole request: "forget
+# everything I just said" and "forget everything about the plumber" are not it
+FORGET_ALL = re.compile(r"(?:(?:ok|okay|now|can you|could you|would you|i want you to),? )*"
+                        r"(?:forget|erase|delete|wipe|clear) (?:everything|(?:all )?your (?:whole |entire )?memor(?:y|ies))"
+                        r"(?: (?:that )?you(?:'ve| have)? (?:know|learned|learnt|remember|remembered|saved|stored))?")
 
 
 def _clean(text):
@@ -237,7 +244,7 @@ def command(text):
                   r"|the house|my family|our family|the family)$", "", low)
     if bare in LIST:
         return ("list", None)
-    if any(p in low for p in FORGET_ALL):
+    if FORGET_ALL.fullmatch(re.sub(r"[, ]+please$", "", bare)):
         return ("forget_all", None)
     m = REMEMBER.match(t)
     if m and m.group(1).strip().lower() not in VAGUE:
@@ -479,8 +486,8 @@ def handle_command(text, speaker=None, speakers=(), voice_mode=False):
         return remember(arg, speaker)
     if kind == "forget":
         return forget(arg)
-    if kind == "forget_all":
-        return forget_all()
+    if kind == "forget_all":        # the router wipes it (forget_all) after a clear yes
+        return "That erases everything I've learned about your household, for good. Are you sure?"
     return describe(speakers, voice_mode)
 
 

@@ -1,103 +1,93 @@
+"""Live flight status from AviationStack."""
 import os
-from jarvis_core.config import TIMEZONE
-import requests
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pytz
+import requests
+
+from jarvis_core.config import TIMEZONE
+from jarvis_core.service import redact
 
 AVIATIONSTACK_KEY = os.getenv("AVIATIONSTACK_API_KEY")
 PT = pytz.timezone(TIMEZONE)
+MAX_GAP_HOURS = 6     # further than this from the calendar's time: not our flight
 
 
-def get_live_flight(flight_number, target_departure=None):
-    """
-    Get live flight status from AviationStack.
-    If target_departure (a timezone-aware datetime) is provided, pick the rotation
-    whose scheduled departure is closest to it — flight numbers repeat within a day.
-    """
+def _time(place, key, airport_clock):
+    """One of AviationStack's times, in the household's time zone, or None.
+    place: the flight's "departure" or "arrival" part.
+
+    Every time comes labelled +00:00, but others who use the service report that
+    it holds the clock on the airport's wall: 07:45 for a 7:45 departure from
+    Los Angeles. airport_clock reads it that way; False believes the label."""
     try:
-        url = "http://api.aviationstack.com/v1/flights"
-        params = {
-            "access_key": AVIATIONSTACK_KEY,
-            "flight_iata": flight_number
-        }
-        resp = requests.get(url, params=params, timeout=10)
+        t = datetime.fromisoformat((place.get(key) or "").replace("Z", "+00:00"))
+        if airport_clock and place.get("timezone"):
+            t = t.replace(tzinfo=ZoneInfo(place["timezone"]))
+        return t.astimezone(PT)
+    except (ValueError, KeyError):      # no time given, or an unknown time zone
+        return None
+
+
+def get_live_flight(flight_number, target_departure):
+    """AviationStack's entry for the flight leaving at target_departure (a
+    time with its zone), or None. A flight number is used again every day, often
+    several times, and its times can be read two ways (see _time): the entry
+    and the reading closest to the calendar's time are the right ones."""
+    try:
+        resp = requests.get("http://api.aviationstack.com/v1/flights", timeout=10, params={
+            "access_key": AVIATIONSTACK_KEY, "flight_iata": flight_number})
         data = resp.json()
-        flights = data.get("data", [])
-        print(f"[AviationStack] {flight_number} → status:{resp.status_code} results:{len(flights)}", flush=True)
+        flights = data.get("data") or []
+        print(f"[AviationStack] {flight_number} → status:{resp.status_code} results:{len(flights)}"
+              + (f" error:{data['error']}" if data.get("error") else ""), flush=True)
 
-        if not flights:
+        best = None
+        for flight in flights:
+            for airport_clock in (True, False):
+                scheduled = _time(flight.get("departure") or {}, "scheduled", airport_clock)
+                if scheduled is None:
+                    continue
+                gap = abs((scheduled - target_departure).total_seconds()) / 60
+                if best is None or gap < best[0]:
+                    best = (gap, {**flight, "airport_clock": airport_clock})
+        if best is None:
             return None
-
-        # No target given — fall back to first result (old behavior)
-        if target_departure is None:
-            return flights[0]
-
-        # Pick the rotation whose scheduled departure is closest to the calendar time
-        best_flight = None
-        best_gap    = None
-        for f in flights:
-            sched_str = f.get("departure", {}).get("scheduled")
-            if not sched_str:
-                continue
-            try:
-                sched_dt = datetime.fromisoformat(sched_str.replace("Z", "+00:00")).astimezone(PT)
-            except Exception:
-                continue
-            gap = abs((sched_dt - target_departure).total_seconds())
-            if best_gap is None or gap < best_gap:
-                best_gap     = gap
-                best_flight  = f
-
-        # If the closest match is still more than 6 hours off, it's not our flight
-        if best_flight is None or best_gap > 6 * 3600:
-            print(f"[AviationStack] No rotation within 6h of target {target_departure}. Best gap: {best_gap}", flush=True)
+        if best[0] > MAX_GAP_HOURS * 60:
+            print(f"[AviationStack] No departure within {MAX_GAP_HOURS}h of {target_departure}: "
+                  f"the closest is {best[0]:.0f} min away.", flush=True)
             return None
-
-        print(f"[AviationStack] Matched rotation {best_gap/60:.0f} min from calendar time.", flush=True)
-        return best_flight
+        print(f"[AviationStack] Matched a departure {best[0]:.0f} min from the calendar's time.", flush=True)
+        return best[1]
 
     except Exception as e:
-        print(f"[AviationStack] Error for {flight_number}: {e}", flush=True)
+        print(f"[AviationStack] Error for {flight_number}: {redact(e)}", flush=True)
         return None
 
 
-def parse_flight_status(live_data):
-    """Parse live flight data into a clean status dict."""
-    if not live_data:
+def parse_flight_status(live):
+    """What get_live_flight returned, as a plain dict; None for no live data.
+    delay_minutes is None when AviationStack doesn't say."""
+    if not live:
         return None
-    pt = pytz.timezone(TIMEZONE)
+    departure, arrival = live.get("departure") or {}, live.get("arrival") or {}
+    status = {
+        "flight_status": live.get("flight_status") or "",
+        "origin": departure.get("iata") or "",
+        "destination": arrival.get("iata") or "",
+        "destination_airport": arrival.get("airport") or "",
+        "terminal": departure.get("terminal") or "",
+        "gate": departure.get("gate") or "",
+    }
+    for key in ("scheduled", "estimated", "actual"):
+        status[f"{key}_departure"] = _time(departure, key, live.get("airport_clock", True))
+        status[f"{key}_arrival"] = _time(arrival, key, live.get("airport_clock", True))
 
-    def to_pt(dt_str):
-        if not dt_str:
-            return None
-        try:
-            dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-            return dt.astimezone(pt)
-        except:
-            return None
-
-    departure = live_data.get("departure", {})
-    arrival   = live_data.get("arrival", {})
-    flight    = live_data.get("flight", {})
-    airline   = live_data.get("airline", {})
-
-    status = dict()
-    status["flight_number"]       = flight.get("iata", "")
-    status["airline"]             = airline.get("name", "")
-    status["flight_status"]       = live_data.get("flight_status", "")
-    status["origin"]              = departure.get("iata", "")
-    status["destination"]         = arrival.get("iata", "")
-    status["origin_airport"]      = departure.get("airport", "")
-    status["destination_airport"] = arrival.get("airport", "")
-    status["terminal"]            = departure.get("terminal", "")
-    status["gate"]                = departure.get("gate", "")
-    status["scheduled_departure"] = to_pt(departure.get("scheduled"))
-    status["actual_departure"]    = to_pt(departure.get("actual"))
-    status["estimated_departure"] = to_pt(departure.get("estimated"))
-    status["scheduled_arrival"]   = to_pt(arrival.get("scheduled"))
-    status["actual_arrival"]      = to_pt(arrival.get("actual"))
-    status["estimated_arrival"]   = to_pt(arrival.get("estimated"))
-    status["delay_minutes"]       = departure.get("delay", 0) or 0
+    delay = departure.get("delay")
+    if delay is None and status["estimated_departure"] and status["scheduled_departure"]:
+        delay = (status["estimated_departure"] - status["scheduled_departure"]).total_seconds() / 60
+    status["delay_minutes"] = None if delay is None else max(int(delay), 0)
     return status
 
 

@@ -60,7 +60,11 @@ cd ~/jarvis-home
    or store them somewhere safe.
 
 The central service checks this token every morning (6:30) and messages you
-on Telegram if it stops working, with the likely reason.
+on Telegram if it stops working: which setting to fix, followed by Google's own
+words (e.g. "The OAuth client was not found." means `GOOGLE_CLIENT_ID` is wrong).
+Services read `~/.jarvis_env` only when they start, so after changing it run
+`systemctl --user restart jarvis 'jarvis-*'` (the alert reminds you if you
+haven't), then check straight away with `curl -s localhost:5006/auth-check`.
 
 ## 4. Telegram bots
 
@@ -85,6 +89,12 @@ for a in andy_mann drew_parture shawn_ping will_due miles_ahead ray_mote jarvis;
 done
 nano agents/shawn_ping/.env                         # …and each agent you use
 ```
+
+Two rules, or a setting silently does nothing:
+
+- In `~/.jarvis_env`, every line starts with `export`.
+- In an agent's `.env`, no `export`, and no comment after a value
+  (`KEY=abc # my key` makes the comment part of the key).
 
 If you edit secrets on another computer, `deploy/push_secrets_from_windows.sh`
 copies the `.env` files to the Pi over ssh.
@@ -112,11 +122,10 @@ This creates a virtualenv (`agents/venv`), installs dependencies, and installs
 one **user systemd service per agent** (`jarvis-<name>`), started now and at
 every boot. At the end it waits for each agent to answer on its local port.
 
-**Not using every agent?** Delete the folders of the ones you don't want
-*before* running the script (it skips missing folders) and remove their
-entries from `registry.json`, so the router never sends requests to them. An
-agent folder without a filled-in `.env` would otherwise be installed and keep
-failing.
+**Not using every agent?** Remove the ones you don't want from `registry.json`
+*before* running the script: it skips them (and stops one you had installed),
+and the router never sends requests to them. An agent without a filled-in
+`.env` would otherwise be installed and keep failing.
 
 ## 8. The voice assistant
 
@@ -138,7 +147,7 @@ loginctl enable-linger "$USER"     # keep user services running without a login
 ```
 
 Optional: the short "on it" clips played while Jarvis works are off by
-default (`JARVIS_ACKS=on` in `~/.jarvis_env` turns them on). To use them,
+default (`export JARVIS_ACKS=on` in `~/.jarvis_env` turns them on). To use them,
 generate them in your chosen voice — they go to `~/acks/`:
 
 ```bash
@@ -190,6 +199,7 @@ Until then, read a service's logs with
 | Every request: "Sorry, I didn't manage to process that" | `journalctl --user -u jarvis -n 50` for `[Router] Haiku routing error` — check `ANTHROPIC_API_KEY` |
 | `journalctl --user`: "No journal files were found" | Logs are in memory only — see "Logs and reboots" above |
 | Sheets agents stop working after a week | OAuth app still in "Testing" — see step 3 |
+| Telegram: "⚠️ Google auth check failed" | The alert names the setting to fix. After editing `~/.jarvis_env`, restart the services, then `curl -s localhost:5006/auth-check` — see step 3 |
 | No sound | `aplay -l`, then set `JARVIS_AUDIO_OUT` (e.g. `hw:1,0`) |
 | "Audio device not found" | `arecord -l`, then set `JARVIS_MIC_NAME` to part of the mic's name |
-| Jarvis wakes up to the TV | Raise the wake threshold in `jarvis-pi.py` (`score > 0.6`), or move the mic |
+| Jarvis wakes up to the TV | Raise `WAKEWORD_THRESHOLD` (0.6) in `jarvis-pi.py`, or move the mic |

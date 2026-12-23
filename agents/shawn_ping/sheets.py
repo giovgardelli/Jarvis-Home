@@ -1,94 +1,80 @@
 import os
+import re
 import gspread
-from datetime import date
-
-# ── Cache ─────────────────────────────────────────────────────────────────────
-_list_cache = None
-
-def _load_cache():
-    global _list_cache
-    _list_cache = get_sheet().worksheet("Shopping_List").get_all_records()
-    print(f"[Cache] Shawn Ping: loaded {len(_list_cache)} items", flush=True)
-    return _list_cache
-
-def invalidate_cache():
-    global _list_cache
-    _list_cache = None
-    print("[Cache] Shawn Ping: cache cleared", flush=True)
-
-def get_shopping_list():
-    global _list_cache
-    if _list_cache is None:
-        return _load_cache()
-    return _list_cache
+from jarvis_core.config import today
+from jarvis_core.sheet_cache import SheetCache
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
-_spreadsheet = None
+_list_ws = None
 
-def get_sheet():
-    """Open the spreadsheet once per process and reuse it (same approach as
-    Miles Ahead). Re-authorizing and re-opening on every call added several
-    Google round-trips per request and tripped the per-minute read quota."""
-    global _spreadsheet
-    if _spreadsheet is None:
+def _list():
+    """The 'Shopping_List' tab, opened once per process and reused (same
+    approach as Miles Ahead). Re-opening it on every call added several Google
+    round-trips per request and tripped the per-minute read quota."""
+    global _list_ws
+    if _list_ws is None:
         from jarvis_core.google_auth import get_credentials
-        creds = get_credentials()
-        client = gspread.authorize(creds)
-        _spreadsheet = client.open_by_key(os.getenv("GOOGLE_SHEET_ID"))
-    return _spreadsheet
+        client = gspread.authorize(get_credentials())
+        _list_ws = client.open_by_key(os.getenv("GOOGLE_SHEET_ID")).worksheet("Shopping_List")
+    return _list_ws
 
-# ── Writes (update Sheet + reload cache) ──────────────────────────────────────
-def add_item(item, added_by=""):
-    sheet = get_sheet().worksheet("Shopping_List")
-    records = sheet.get_all_records()
-    next_num = len(records) + 1
-    today = date.today().strftime("%m/%d/%Y")
-    sheet.append_row([next_num, item, added_by, today])
-    _load_cache()
+def _name(row):
+    return str(row.get("Item", "")).strip()
 
-def remove_items(numbers):
-    sheet = get_sheet().worksheet("Shopping_List")
-    records = sheet.get_all_records()
-    rows_to_delete = []
-    for i, row in enumerate(records):
-        if int(row.get("#", 0)) in numbers:
-            rows_to_delete.append(i + 2)
-    for row_idx in sorted(rows_to_delete, reverse=True):
-        sheet.delete_rows(row_idx)
-    renumber_list()
-    _load_cache()
-    return len(rows_to_delete)
+cache = SheetCache("Shawn Ping", lambda: [row for row in _list().get_all_records() if _name(row)])
+get_shopping_list = cache.get
 
-def remove_item_by_name(item_name):
-    sheet = get_sheet().worksheet("Shopping_List")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if row["Item"].lower() == item_name.lower():
-            sheet.delete_rows(i + 2)
-            renumber_list()
-            _load_cache()
-            return True
-    return False
+def _runs(numbers):
+    """[2, 3, 4, 7] → [(2, 4), (7, 7)]"""
+    runs = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1] = (runs[-1][0], n)
+        else:
+            runs.append((n, n))
+    return runs
 
-def renumber_list():
-    # One batch write for the whole "#" column instead of one API call per row
-    sheet = get_sheet().worksheet("Shopping_List")
-    records = sheet.get_all_records()
-    if not records:
-        return
-    # Keyword args: gspread 5.x and 6.x disagree on positional order
-    sheet.update(range_name=f"A2:A{len(records) + 1}", values=[[i + 1] for i in range(len(records))])
+# ── Writes (then the sheet is read again) ─────────────────────────────────────
+def add_items(items, added_by=""):
+    """Add several items in one write."""
+    sheet = _list()
+    count = len(sheet.get_all_records())
+    day = today().strftime("%m/%d/%Y")
+    sheet.append_rows([[count + n, item, added_by, day] for n, item in enumerate(items, start=1)])
+    cache.load()
+
+def remove_items(names):
+    """Remove these items, all in one go. Returns the ones that were there."""
+    sheet = _list()
+    rows = sheet.get_all_records()
+    wanted = {n.strip().lower() for n in names} - {""}
+    hits = [i for i, row in enumerate(rows) if _name(row).lower() in wanted]
+    # Neighbouring rows go in one call: "clear the list" is one write, not twenty
+    for first, last in reversed(_runs(hits)):
+        sheet.delete_rows(first + 2, last + 2)
+    left = len(rows) - len(hits)
+    if hits and left:
+        # Renumber in one write. Keyword args: gspread 5.x and 6.x disagree on
+        # positional order
+        sheet.update(range_name=f"A2:A{left + 1}", values=[[n] for n in range(1, left + 1)])
+    cache.load()
+    return [_name(rows[i]) for i in hits]
+
+# ── Near-duplicates ───────────────────────────────────────────────────────────
+IGNORE = {"the", "a", "an", "of", "for", "and", "or"}
+
+def _words(text):
+    """Whole words, singular ("eggs" = "egg"), so "tea" isn't found in "steak"."""
+    words = set()
+    for w in re.findall(r"\w+", str(text).lower()):
+        if w.endswith("ies") and len(w) > 4:
+            w = w[:-3] + "y"
+        elif w.endswith(("oes", "ches", "shes", "sses", "xes")):
+            w = w[:-2]
+        elif w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        words.add(w)
+    return words - IGNORE
 
 def get_similar_items(new_item, existing_items):
-    new_lower = new_item.lower()
-    similar = []
-    for item in existing_items:
-        existing_lower = item["Item"].lower()
-        new_words = set(new_lower.split())
-        existing_words = set(existing_lower.split())
-        common_words = new_words & existing_words
-        ignore = {"the", "a", "an", "of", "for", "and", "or"}
-        meaningful_common = common_words - ignore
-        if meaningful_common or new_lower in existing_lower or existing_lower in new_lower:
-            similar.append(item)
-    return similar
+    return [item for item in existing_items if _words(new_item) & _words(item["Item"])]

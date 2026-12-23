@@ -1,9 +1,6 @@
-from datetime import date
-from sheets import get_tasks, get_home_info
-
 # ─── Event → System Mapping ───────────────────────────────────────────────────
-# Maps weather events to home systems they affect
-# Users can override these via WhatsApp
+# Maps weather events to home systems they affect. A task's own "Weather
+# Triggers" cell in the sheet adds it to more events.
 
 EVENT_SYSTEM_MAP = {
     "fire": ["HVAC", "Interior", "Exterior", "Roof"],
@@ -15,60 +12,51 @@ EVENT_SYSTEM_MAP = {
     "cold": ["Plumbing", "HVAC", "Exterior"],
     "hail": ["Roof", "Exterior"],
     "earthquake": ["Plumbing", "Roof", "Exterior", "HVAC"],
-    "humidity": ["HVAC", "Interior"]
 }
 
 # ─── Event → Phase Thresholds ─────────────────────────────────────────────────
+# Phase 1: get ready. Phase 2: it's happening. The *_triggers are the National
+# Weather Service's alert names, word for word. It renamed its cold alerts in
+# October 2024 and its heat alerts in March 2025 ("Extreme …"); the old names
+# stay in the lists.
 
 PHASE_THRESHOLDS = {
     "fire": {
         "phase1_triggers": ["Red Flag Warning", "Fire Warning", "Fire Weather Watch"],
-        "phase2_aqi": 150,
-        "phase3_aqi": 50
+        "phase2_aqi": 150
     },
     "high_aqi": {
         "phase1_aqi": 100,
-        "phase2_aqi": 150,
-        "phase3_aqi": 50
+        "phase2_aqi": 150
     },
     "winds": {
         "phase1_triggers": ["Wind Advisory", "High Wind Watch"],
-        "phase2_triggers": ["High Wind Warning"],
-        "phase3_triggers": []
+        "phase2_triggers": ["High Wind Warning"]
     },
     "santa_ana": {
         "phase1_triggers": ["Red Flag Warning"],
-        "phase2_triggers": ["High Wind Warning"],
-        "phase3_triggers": []
+        "phase2_triggers": ["High Wind Warning"]
     },
     "rain": {
         "phase1_triggers": ["Flood Watch", "Flash Flood Watch"],
-        "phase2_triggers": ["Flood Warning", "Flash Flood Warning"],
-        "phase3_triggers": []
+        "phase2_triggers": ["Flood Warning", "Flash Flood Warning"]
     },
     "heat": {
-        "phase1_triggers": ["Heat Advisory", "Excessive Heat Watch"],
-        "phase2_triggers": ["Excessive Heat Warning"],
-        "phase3_temp": 90
+        "phase1_triggers": ["Heat Advisory", "Extreme Heat Watch", "Excessive Heat Watch"],
+        "phase2_triggers": ["Extreme Heat Warning", "Excessive Heat Warning"],
+        "above": 90     # °F at some point in the hours ahead, when there is no alert
     },
     "cold": {
-        "phase1_triggers": ["Freeze Watch", "Wind Chill Advisory"],
-        "phase2_triggers": ["Freeze Warning", "Wind Chill Warning"],
-        "phase3_temp": 40
+        "phase1_triggers": ["Freeze Watch", "Cold Weather Advisory", "Extreme Cold Watch", "Wind Chill Advisory"],
+        "phase2_triggers": ["Freeze Warning", "Extreme Cold Warning", "Wind Chill Warning"],
+        "below": 32
     },
     "hail": {
         "phase1_triggers": ["Severe Thunderstorm Watch"],
-        "phase2_triggers": ["Severe Thunderstorm Warning"],
-        "phase3_triggers": []
+        "phase2_triggers": ["Severe Thunderstorm Warning"]
     },
     "earthquake": {
-        "phase2_magnitude": 4.0,
-        "phase3_hours": 24
-    },
-    "humidity": {
-        "phase1_triggers": [],
-        "phase2_triggers": [],
-        "phase3_triggers": []
+        "phase2_magnitude": 4.0
     }
 }
 
@@ -76,153 +64,93 @@ PHASE_THRESHOLDS = {
 
 def detect_active_events(conditions):
     """
-    Given weather conditions, return a list of active events with their phase.
-    Each event: {"type": "fire", "phase": 1, "detail": "Red Flag Warning"}
+    Given weather conditions, return a list of active events with their phase:
+    {"types": {"fire": 1, "santa_ana": 1}, "phase": 1, "detail": "Red Flag Warning", "key": "..."}
+    types: one alert can be about several things, each with its phase, its
+    tasks and its switch in the sheet. It's still one event.
+    key stays the same from one check to the next while it's the same event;
+    detail can hold a live reading (AQI 120 this morning, 131 tonight).
+    lasts: it's only over after this many hours without it.
     """
-    active = []
-    alerts = conditions.get("alerts", [])
-    aqi_data = conditions.get("air_quality")
-    forecast = conditions.get("forecast")
-    earthquakes = conditions.get("earthquakes", [])
-    alert_events = [a.get("event", "") for a in alerts]
+    active, by_alert = [], {}
+    limits = PHASE_THRESHOLDS
 
-    # Fire / AQI
-    aqi = aqi_data.get("aqi") if aqi_data else None
-    fire_alert = any(t in alert_events for t in
-                     PHASE_THRESHOLDS["fire"]["phase1_triggers"])
+    def add(event_type, phase, detail, which="", from_alert=None, **more):
+        if from_alert in by_alert:
+            by_alert[from_alert]["types"][event_type] = phase
+            return
+        active.append({"types": {event_type: phase}, "phase": phase, "detail": detail,
+                       "key": f"{event_type}_phase{phase}_{which}", "lasts": 0, **more})
+        if from_alert:
+            by_alert[from_alert] = active[-1]
 
-    if fire_alert and aqi and aqi >= PHASE_THRESHOLDS["fire"]["phase2_aqi"]:
-        active.append({
-            "type": "fire",
-            "phase": 2,
-            "detail": f"Active fire conditions + AQI {aqi}"
-        })
-    elif fire_alert:
-        active.append({
-            "type": "fire",
-            "phase": 1,
-            "detail": next((a["event"] for a in alerts
-                           if a["event"] in PHASE_THRESHOLDS["fire"]["phase1_triggers"]),
-                          "Fire warning")
-        })
-    elif aqi and aqi <= PHASE_THRESHOLDS["fire"]["phase3_aqi"]:
-        # Only send phase 3 if we were previously in a fire event
-        # (handled by state tracking in scheduler)
-        pass
+    def alert(event_type, phase):
+        """The name of a current weather-service alert for this phase, or None."""
+        names = limits[event_type][f"phase{phase}_triggers"]
+        return next((a["event"] for a in conditions.get("alerts") or [] if a.get("event") in names), None)
 
-    # High AQI without fire warning
-    if not fire_alert and aqi:
-        if aqi >= PHASE_THRESHOLDS["high_aqi"]["phase2_aqi"]:
-            active.append({
-                "type": "high_aqi",
-                "phase": 2,
-                "detail": f"AQI {aqi} - {aqi_data.get('category', '')}"
-            })
-        elif aqi >= PHASE_THRESHOLDS["high_aqi"]["phase1_aqi"]:
-            active.append({
-                "type": "high_aqi",
-                "phase": 1,
-                "detail": f"AQI {aqi} - {aqi_data.get('category', '')}"
-            })
+    # Fire, or bad air without a fire warning
+    air = conditions.get("air_quality") or {}
+    aqi = air.get("aqi") or 0
+    fire = alert("fire", 1)
+    if fire and aqi >= limits["fire"]["phase2_aqi"]:
+        add("fire", 2, f"Active fire conditions + AQI {aqi}", from_alert=fire)
+    elif fire:
+        add("fire", 1, fire, fire, from_alert=fire)
+    elif aqi >= limits["high_aqi"]["phase1_aqi"]:
+        phase = 2 if aqi >= limits["high_aqi"]["phase2_aqi"] else 1
+        add("high_aqi", phase, f"AQI {aqi} - {air.get('category', '')}")
 
-    # Winds / Santa Ana
-    for event_type, nws_events in [
-        ("winds", PHASE_THRESHOLDS["winds"]),
-        ("santa_ana", PHASE_THRESHOLDS["santa_ana"]),
-        ("rain", PHASE_THRESHOLDS["rain"]),
-        ("heat", PHASE_THRESHOLDS["heat"]),
-        ("cold", PHASE_THRESHOLDS["cold"]),
-        ("hail", PHASE_THRESHOLDS["hail"])
-    ]:
-        phase2 = nws_events.get("phase2_triggers", [])
-        phase1 = nws_events.get("phase1_triggers", [])
-        if any(t in alert_events for t in phase2):
-            active.append({
-                "type": event_type,
-                "phase": 2,
-                "detail": next((a["event"] for a in alerts
-                               if a["event"] in phase2), event_type)
-            })
-        elif any(t in alert_events for t in phase1):
-            active.append({
-                "type": event_type,
-                "phase": 1,
-                "detail": next((a["event"] for a in alerts
-                               if a["event"] in phase1), event_type)
-            })
+    for event_type in ("winds", "santa_ana", "rain", "heat", "cold", "hail"):
+        phase = 2 if alert(event_type, 2) else 1
+        name = alert(event_type, phase)
+        if name:
+            add(event_type, phase, name, name, from_alert=name)
 
-    # Temperature-based heat/cold phase 3
-    if forecast:
-        temp = forecast.get("temperature")
-        if temp:
-            if temp > PHASE_THRESHOLDS["heat"].get("phase3_temp", 90):
-                if not any(e["type"] == "heat" for e in active):
-                    active.append({
-                        "type": "heat",
-                        "phase": 2,
-                        "detail": f"Temperature {temp}°F"
-                    })
-            if temp < 32:
-                if not any(e["type"] == "cold" for e in active):
-                    active.append({
-                        "type": "cold",
-                        "phase": 2,
-                        "detail": f"Temperature {temp}°F - freezing conditions"
-                    })
+    # Very hot or freezing in the hours ahead, with no alert out for it. Hot days
+    # have cool nights: it's one spell until a whole day stays within the limits
+    hours = conditions.get("forecast") or []
+    if hours:
+        types = {t for e in active for t in e["types"]}
+        above, below = limits["heat"]["above"], limits["cold"]["below"]
+        (high, high_at), (low, low_at) = max(hours, key=lambda h: h[0]), min(hours, key=lambda h: h[0])
+        if high > above and "heat" not in types:
+            add("heat", 2 if hours[0][0] > above else 1, f"Up to {high}°F around {high_at}",
+                key="hot spell", lasts=36)
+        if low < below and "cold" not in types:
+            add("cold", 2 if hours[0][0] < below else 1, f"Down to {low}°F around {low_at} - freezing",
+                key="freezing spell", lasts=36)
 
-    # Earthquakes
-    for quake in earthquakes:
-        if quake["magnitude"] >= PHASE_THRESHOLDS["earthquake"]["phase2_magnitude"]:
-            active.append({
-                "type": "earthquake",
-                "phase": 2,
-                "detail": f"M{quake['magnitude']} - {quake['place']} at {quake['time']}"
-            })
+    for quake in conditions.get("earthquakes", []):
+        if quake["magnitude"] >= limits["earthquake"]["phase2_magnitude"]:
+            add("earthquake", 2, f"M{quake['magnitude']} - {quake['place']} at {quake['time']}", quake.get("id"))
 
     return active
 
 # ─── Task Matching ────────────────────────────────────────────────────────────
 
-def get_affected_tasks(event_type, tasks):
-    """Return tasks affected by a weather event."""
-    affected_systems = EVENT_SYSTEM_MAP.get(event_type, [])
-    affected = []
-    for task in tasks:
-        # Check Weather Triggers column first
-        weather_triggers = task.get("Weather Triggers", "")
-        if weather_triggers:
-            triggers = [t.strip().lower() for t in str(weather_triggers).split(",")]
-            if event_type in triggers:
-                affected.append(task)
-                continue
-        # Fall back to system mapping
-        if task.get("System", "") in affected_systems:
-            affected.append(task)
-    return affected
+def get_affected_tasks(event_types, tasks):
+    """The tasks that one of these events affects: it's in the task's Weather
+    Triggers cell, or the task's system is one it's mapped to."""
+    systems = {system for t in event_types for system in EVENT_SYSTEM_MAP[t]}
+    return [task for task in tasks
+            if task.get("System", "") in systems
+            or {t.strip().lower() for t in str(task.get("Weather Triggers", "")).split(",")} & set(event_types)]
 
 # ─── Alert Message Builder ────────────────────────────────────────────────────
 
 def build_weather_alert(event, tasks, home_info_str, preferences):
-    """Build a personalized alert message for a weather event."""
-    event_type = event["type"]
+    """Build a personalized alert message for a weather event, or None if all
+    it's about is switched off in the sheet's Weather_Preferences tab."""
     phase = event["phase"]
     detail = event["detail"]
-    affected_tasks = get_affected_tasks(event_type, tasks)
-
-    # Check if this phase is enabled in preferences
-    pref_key = f"{event_type}_phase{phase}"
-    prefs = dict()
-    for line in home_info_str.split("\n"):
-        if ":" in line:
-            k, v = line.split(":", 1)
-            prefs[k.strip()] = v.strip()
-
-    # Parse preferences from Weather_Preferences
-    if preferences.get(pref_key, "true").lower() == "false":
+    disabled = [d.strip() for d in str(preferences.get("disabled_triggers", "")).split(",")]
+    switches = {t: f"{t}_phase{p}" for t, p in event["types"].items() if t not in disabled}
+    switches = {t: key for t, key in switches.items()
+                if str(preferences.get(key, "true")).strip().lower() != "false"}
+    if not switches:
         return None
-    disabled = preferences.get("disabled_triggers", "")
-    if event_type in [d.strip() for d in disabled.split(",")]:
-        return None
+    affected_tasks = get_affected_tasks(switches, tasks)
 
     # Get HVAC filter size from home info if relevant
     filter_size = ""
@@ -236,37 +164,32 @@ def build_weather_alert(event, tasks, home_info_str, preferences):
         "fire": "🔥", "high_aqi": "😷", "winds": "💨",
         "santa_ana": "🌬️", "rain": "🌧️", "heat": "🌡️",
         "cold": "🥶", "hail": "⛈️", "earthquake": "🏚️",
-        "humidity": "💧"
     }
-    phase_label = {1: "⚠️ HEADS UP", 2: "🚨 ACTIVE ALERT", 3: "✅ ALL CLEAR"}
-    emoji = emoji_map.get(event_type, "⚠️")
+    phase_label = {1: "⚠️ HEADS UP", 2: "🚨 ACTIVE ALERT"}
+    emoji = emoji_map[next(iter(switches))]
 
     msg = f"{emoji} {phase_label.get(phase, 'ALERT')}: {detail}\n\n"
 
     if affected_tasks:
-        if phase == 1:
-            msg += "Recommended actions to prepare:\n"
-        elif phase == 2:
-            msg += "Recommended actions now:\n"
-        else:
-            msg += "Now that conditions have cleared:\n"
+        msg += "Recommended actions to prepare:\n" if phase == 1 else "Recommended actions now:\n"
 
         for task in affected_tasks[:4]:  # Max 4 tasks per alert
             msg += f"• {task['Task']}"
-            if phase == 1 and event_type in ["fire", "high_aqi"] and filter_size:
+            if filter_size and "filter" in task["Task"].lower():
                 msg += f" (filter size: {filter_size})"
             msg += "\n"
 
-    msg += "\nReply to snooze or adjust these alerts."
+    rows = " and ".join(f"`{key}` = `false`" for key in switches.values())
+    msg += f"\nTo stop these, add {rows} to the sheet's `Weather_Preferences` tab."
     return msg
 
 # ─── Preferences Reader ───────────────────────────────────────────────────────
 
 def get_weather_preferences(sheet_obj):
-    """Read Weather_Preferences tab."""
+    """Read the (optional) Weather_Preferences tab."""
     try:
         sheet = sheet_obj.worksheet("Weather_Preferences")
         rows = sheet.get_all_records()
-        return {r["Field"]: r["Value"] for r in rows}
-    except:
+        return {str(r["Field"]).strip(): r["Value"] for r in rows}
+    except Exception:
         return {}

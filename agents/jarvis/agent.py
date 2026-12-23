@@ -6,18 +6,17 @@ this module adapts it for Telegram and gathers the morning-brief data.
 """
 from concurrent.futures import ThreadPoolExecutor
 
-from jarvis_core import router
+from jarvis_core import router, task_list
 from jarvis_core.registry import agent as registry_agent
 
 
-def jarvis_respond(user_input, speaker, chat_id, voice_mode=False, history=None,
-                   last_full_response=None, task_sources=None):
-    """Answer a Telegram message (voice_mode=True for Telegram voice notes)."""
+def jarvis_respond(user_input, speaker, chat_id, history=None, last_full_response=None, task_sources=None):
+    """Answer a Telegram message."""
     return router.route(
         user_input, speaker,
         history=history,
         last_full=last_full_response,
-        voice_mode=voice_mode,
+        voice_mode=False,
         channel="telegram",
         task_sources=task_sources,
         chat_id=chat_id,
@@ -34,53 +33,47 @@ MORNING_QUERIES = [
 
 
 def get_morning_data() -> dict:
-    """Ask the agents for this week's tasks/maintenance/flights (in parallel)."""
+    """Ask the agents for this week's tasks, maintenance and flights (in
+    parallel). {speaker: {"tasks": soonest first, each with the "list" it's on,
+    "flights": text, "missing": the agents that couldn't answer}} — a brief
+    without their part has to say so, not "nothing due"."""
     def ask(query):
         key, agent_id, speaker, question = query
-        r = router.dispatch(agent_id, question, {"original_message": question}, speaker,
-                            voice_mode=False, chat_id=0)
-        return key, r["response_text"]
+        return key, router.dispatch(agent_id, question, {"original_message": question, "list_tasks": True},
+                                    speaker, voice_mode=False, chat_id=0)
 
     # Skip agents this install doesn't run (not in registry.json)
     queries = [q for q in MORNING_QUERIES if registry_agent(q[1])]
     with ThreadPoolExecutor(max_workers=max(len(queries), 1)) as pool:
         results = dict(pool.map(ask, queries))
 
-    def context(name, tasks_key):
-        return (
-            f"{name}'s tasks this week:\n" + results.get(tasks_key, "No tasks found") + "\n\n"
-            "Home maintenance:\n" + results.get("andy_mann", "No tasks found") + "\n\n"
-            "Flights:\n" + results.get("drew_parture", "No flights found")
-        )
-
-    raw_sources = {
-        "gio": {"will_due": results.get("will_due_gio", ""), "andy_mann": results.get("andy_mann", "")},
-        "kenz": {"will_due": results.get("will_due_kenz", ""), "andy_mann": results.get("andy_mann", "")},
-    }
-    return {"gio": context("Gio", "will_due_gio"), "kenz": context("Kenz", "will_due_kenz"), "raw_sources": raw_sources}
+    data = {}
+    for speaker in ("gio", "kenz"):
+        keys = {"will_due": f"will_due_{speaker}", "andy_mann": "andy_mann", "drew_parture": "drew_parture"}
+        got = {agent_id: results[key] for agent_id, key in keys.items() if key in results}
+        missing = [agent_id for agent_id, r in got.items() if r["status"] == "error"]
+        data[speaker] = {
+            "tasks": task_list.by_date([{**t, "list": agent_id} for agent_id, r in got.items()
+                                        if agent_id not in missing for t in r.get("tasks") or []]),
+            "flights": got.get("drew_parture", {}).get("response_text", "") if "drew_parture" not in missing else "",
+            "missing": missing,
+        }
+    return data
 
 
 # ── The written brief: tasks numbered in code, so "1 is done" works ───────────
-# Claude picks and orders this week's tasks (structured output); the numbers,
-# and the record of which list each came from, are added here. The router's
-# "1 is done" reads that record (state.get_brief_items).
+# Claude picks this week's tasks from a numbered list and writes the sentences
+# around them; names and dates come from the lists themselves. The router's
+# "1 is done" reads the record of what was shown (state.get_brief_items).
 
 MAX_BRIEF_TASKS = 10   # a safety limit only; the prompt asks for the top few
+WITHOUT_CLAUDE = 5     # how many when Claude can't be reached to pick them
 
 BRIEF_SCHEMA = {
     "type": "object",
     "properties": {
         "greeting": {"type": "string"},
-        "tasks": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "task": {"type": "string"},
-                "list": {"type": "string", "enum": ["will_due", "andy_mann"]},
-                "when": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-            },
-            "required": ["task", "list", "when"],
-            "additionalProperties": False,
-        }},
+        "tasks": {"type": "array", "items": {"type": "integer"}},
         "flights": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "closing": {"type": "string"},
     },
@@ -90,39 +83,46 @@ BRIEF_SCHEMA = {
 
 
 def brief_prompt(name, data):
+    tasks = "\n".join(f"{n}. {t['task']} ({'home maintenance' if t.get('home') else 'to-do'}, {task_list.when(t)})"
+                      for n, t in enumerate(data["tasks"], start=1))
+
+    def nothing(*agents):
+        return "(couldn't be checked this morning)" if {*agents} & {*data["missing"]} else "None."
     return (
         "You are Jarvis. Write " + name + "'s morning briefing as JSON.\n\n"
-        "Data from agents:\n" + data + "\n\n"
+        "Tasks due this week:\n" + (tasks or nothing("will_due", "andy_mann")) + "\n\n"
+        "Flights:\n" + (data["flights"] or nothing("drew_parture")) + "\n\n"
         "- greeting: one warm good-morning sentence.\n"
-        # Which tasks, and how many, is the brief's original rule — only the
-        # numbering is new
-        "- tasks: the top 2-3 tasks due this week, plus key home maintenance — be concise, "
-        "this is a morning summary, not a report. Most urgent first. task: its name exactly as "
-        "written in the data. list: \"will_due\" for to-do items, \"andy_mann\" for home "
-        "maintenance. when: a short note such as \"due Friday\" or \"urgent\", or null.\n"
+        "- tasks: the numbers of the top 2-3 to-dos, plus key home maintenance — be concise, "
+        "this is a morning summary, not a report. Most urgent first.\n"
         "- flights: one sentence about flights today or this week, or null if none.\n"
         "- closing: one short encouraging sentence.\n"
-        "Only use what is in the data — never invent tasks or flights."
+        "Only use what is above — never invent tasks or flights."
     )
 
 
-def render_brief(brief):
-    """(Telegram text, numbered items) from the structured brief."""
-    tasks = [t for t in brief.get("tasks", []) if (t.get("task") or "").strip()][:MAX_BRIEF_TASKS]
-    items = [{"n": n, "task": t["task"].strip(), "list": t["list"], "done": False}
-             for n, t in enumerate(tasks, start=1)]
-    lines = [brief.get("greeting", "Good morning!").strip(), ""]
+def render_brief(brief, name, data):
+    """(Telegram text, numbered items). brief: Claude's part, or {} when there
+    is none: then the first few tasks, and the flights as Drew told them."""
+    tasks, missing = data["tasks"], data["missing"]
+    picked = [tasks[n - 1] for n in dict.fromkeys(brief.get("tasks", [])) if 1 <= n <= len(tasks)]
+    picked = picked[:MAX_BRIEF_TASKS] or tasks[:WITHOUT_CLAUDE]
+    items = [{"n": n, "task": t["task"], "list": t["list"], "done": False} for n, t in enumerate(picked, start=1)]
+    lines = [brief.get("greeting", "").strip() or f"Good morning, {name}!", ""]
     if items:
         lines.append("📋 *This week*")
-        for item, t in zip(items, tasks):
-            home = "🏠 " if item["list"] == "andy_mann" else ""
-            when = (t.get("when") or "").strip()
-            lines.append(f"#{item['n']} {home}{item['task']}" + (f" — {when}" if when else ""))
-        lines.append("_Reply \"1 done\" (or \"mark 2 and 3 done\") to tick them off._")
-    else:
+        lines += [f"#{n} {'🏠 ' if t.get('home') else ''}{t['task']} — {task_list.when(t)}"
+                  for n, t in enumerate(picked, start=1)]
+        lines.append(task_list.HOW_TO_TICK_OFF)
+    elif not {"will_due", "andy_mann"} & set(missing):
         lines.append("📋 Nothing due this week.")
-    if brief.get("flights"):
-        lines += ["", "✈️ " + brief["flights"].strip()]
+    if missing:
+        names = [(registry_agent(a) or {}).get("display_name", a) for a in missing]
+        lines += [""] if items else []
+        lines.append(f"⚠️ I couldn't reach {' or '.join(names)} this morning, so this may be incomplete.")
+    flights = ((brief.get("flights") if brief else data["flights"]) or "").strip()
+    if flights and "drew_parture" not in missing:
+        lines += ["", "✈️ " + flights]
     if brief.get("closing"):
         lines += ["", brief["closing"].strip()]
     return "\n".join(lines), items

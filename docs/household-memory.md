@@ -27,7 +27,8 @@ Learning happens once a night, at **3:30am**:
 Nothing is added in real time, so it never slows a reply down.
 
 **Never stored:** passwords, PINs, door, garage or alarm codes, and card or
-account numbers. This is checked in code, not only asked of the AI.
+account numbers. This is checked in code, not only asked of the AI: a request
+or reply that looks like one isn't put in the inbox at all.
 Time-bound facts ("staying until Sunday") expire on their own. A pattern
 that isn't seen again within 45 days is dropped.
 
@@ -47,7 +48,10 @@ that isn't seen again within 45 days is dropped.
     birthday shows in Gio's list.
 - "Forget that …": removes the closest matching fact. It also won't be
   learned again.
-- "Forget everything": wipes the memory.
+- "Forget everything": asks "Are you sure?" first, because it can't be undone.
+  Only a clear yes ("yes", "I'm sure", "go ahead") wipes the memory; "no", "okay"
+  or anything else keeps it. "Forget everything about the plumber" removes that
+  one fact, without asking.
 
 Not memory commands:
 - "Remember to …" goes to the to-do list.
@@ -94,7 +98,7 @@ when Jarvis knows who said it:
   reply** to make a best guess. The guess is used only when the match is
   confident and clearly beats the other voice; otherwise the fact goes to
   the household. A wrong guess only misfiles a fact; it never blocks or
-  changes an answer. `MEMORY_VOICE_GUESS=off` turns the guess off.
+  changes an answer. `export MEMORY_VOICE_GUESS=off` turns the guess off.
 
 Personal facts are only used for that person, or when the request names
 them.
@@ -107,15 +111,17 @@ only the few facts that match it are sent, not the whole memory:
   Kenz's aunt visiting?" or route with context.
 - **Gemini** (web answers) only sees facts marked safe for search: city,
   team, favourite store or cuisine. It never sees health, schedules,
-  travel, relationships or anything about guests.
+  travel, relationships or anything about guests. For a follow-up question
+  ("what about tomorrow?") it also gets one sentence from Claude saying what
+  you mean, but not the conversation.
 - The nightly learning sends the day's exchanges to Claude once more. They
   were already sent once when they were routed.
 
 ## Settings and tools
 
 In `~/.jarvis_env`:
-- `MEMORY=off` switches the whole feature off.
-- `MEMORY_VOICE_GUESS=off` stops the background voice guess.
+- `export MEMORY=off` switches the whole feature off.
+- `export MEMORY_VOICE_GUESS=off` stops the background voice guess.
 
 On the Pi, from the repo root:
 

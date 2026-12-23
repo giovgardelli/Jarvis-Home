@@ -28,9 +28,9 @@ Telegram bot**, without the voice assistant.
 | Piece | What it does | Needs | Guide |
 |---|---|---|---|
 | **Voice assistant** | Wake word, speech-to-text, routing, streamed speech, LEDs, timers & alarms, morning brief, music | Pi + USB mic/speaker, Deepgram, ElevenLabs, Anthropic | [docs/voice-assistant.md](docs/voice-assistant.md) |
-| **Router** | Sends each request to the right agent: instant keyword shortcuts, then Claude with structured output; parallel multi-agent answers | Anthropic (+ Gemini for web answers) | [docs/router.md](docs/router.md) |
+| **Router** | Sends each request to the right agent: instant keyword shortcuts, then Claude with structured output; one overview of everything that's due | Anthropic (+ Gemini for web answers) | [docs/router.md](docs/router.md) |
 | **Shawn Ping** | Shared shopping list | Telegram, Google Sheets, Anthropic | [agents/shawn_ping](agents/shawn_ping/README.md) |
-| **Will Due** | Shared to-do list with owners and priorities | Telegram, Google Sheets, Anthropic | [agents/will_due](agents/will_due/README.md) |
+| **Will Due** | Shared to-do list with owners and due dates | Telegram, Google Sheets, Anthropic | [agents/will_due](agents/will_due/README.md) |
 | **Andy Mann** | Home maintenance schedule, warranties, contractors, weather & air-quality alerts | Telegram, Google Sheets, Anthropic (+ AirNow) | [agents/andy_mann](agents/andy_mann/README.md) |
 | **Drew Parture** | Flights from your Google Calendar: morning heads-up, delay, departure and landing alerts | Telegram, Google Calendar, AviationStack, Anthropic | [agents/drew_parture](agents/drew_parture/README.md) |
 | **Ray Mote** *(optional)* | Nest thermostats by voice: set, warmer/cooler, heat/cool/eco, what it's set to, within limits you choose | Google Nest (Device Access), Anthropic for unusual phrasing | [agents/ray_mote](agents/ray_mote/README.md) |
@@ -76,7 +76,7 @@ replies, web questions — and how to keep more of it local is covered in
 | Path | What it is |
 |---|---|
 | `jarvis-pi.py` | Voice loop |
-| `jarvis_core/` | Shared code: router, agent registry, household, Telegram poller, Google auth, state, config |
+| `jarvis_core/` | Shared code: router, agent registry, household, Telegram poller and sender (`service.py`), Google auth, the hour-old copy of each Google Sheet (`sheet_cache.py`), task lists in writing and out loud (`task_list.py`), reading flights from the calendar (`flight_calendar.py`), state, config |
 | `registry.json` | The agents: endpoints, routing hints, sensitivity tier |
 | `household.json` | Who lives here: names and spellings speech-to-text might produce |
 | `agents/<name>/` | One agent per folder, each a small Flask app + Telegram bot (`pi_run.py`) |
@@ -88,6 +88,22 @@ replies, web questions — and how to keep more of it local is covered in
 
 ## Recent changes
 
+- **Dec 2026** — A full review. Jarvis no longer says something is done when it
+  isn't: cancelled flights aren't "on time", a list or calendar that can't be
+  read isn't "nothing due", and a price check really checks. Asking whether
+  something was done never does it. New: to-dos have real due dates ("by
+  Friday", "move it to next week"), and "2 done" means the second task on the
+  list you were shown. An alarm rings until you say "stop", and timers without a
+  name no longer replace each other. "Text Kenz I'm late" sends it. Andy warns
+  of a freezing night the evening before. "Rebooked Denver Feb 3 at $120" gives
+  Miles the new price to beat. "Forget everything" asks if you're sure. Requests
+  with a password or a code in them no longer end up in the log files (older
+  files: [docs/going-local.md](docs/going-local.md)).
+  *Updating an older copy:* `JARVIS_SECRET` in `~/.jarvis_env` can't be blank any
+  more: the agents then refuse every request. Drew's Uber links and Telegram
+  voice notes are gone, and a flight that only says where to ("Flight to
+  Baltimore") has its fare tracked only if you set `USUAL_ROUTE`
+  ([Miles Ahead](agents/miles_ahead/README.md)).
 - **Nov 2026** — "1 done" from the morning brief ticks off the exact task, with
   no AI call in between. Agents' conversation memory resets each day, so an
   old message can't contradict today's data. The "on it" clips while Jarvis

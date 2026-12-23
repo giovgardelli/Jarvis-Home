@@ -8,6 +8,8 @@ OFFERED_MORE = "There are a few more — want to hear them?"
 
 def classify(r, text, last_full=OFFERED_MORE):
     """Mirror of the order route() checks things in (before Haiku)."""
+    if r._message_request(text):
+        return "message"
     if r._is_text_me(text, last_full):
         return "text_me"
     if r._is_hear_more(text, last_full):
@@ -168,6 +170,51 @@ CASES = {
     "set the oven to 350 degrees": "haiku",
     "turn it down": "music:down",
     "play some hot jazz upstairs": "music:play",
+    # "today" and "this week" alone don't make a question about the to-do list
+    "what do I have this week": "multi",
+    "what's due today": "multi",
+    "what should I do today": "multi",
+    "what do we need to get done this week": "multi",
+    "what's going on today": "multi",
+    "anything going on this week": "multi",
+    "what does my week look like": "multi",
+    "what's the weather today": "haiku",
+    "is it going to rain this week": "haiku",
+    "who won today": "web",
+    "did the Mariners win today": "haiku",
+    "what's in the news today": "haiku",
+    "summary of the news": "haiku",
+    "what should I wear today": "haiku",
+    "what's today's date": "haiku",
+    "is the bank open today": "haiku",
+    "what's happening in Seattle today": "haiku",
+    "fun things to do in Portland": "haiku",
+    "what are my tasks this week": "haiku",
+    "any delays today": "haiku",
+    "any flights this week": "drew_parture",
+    "what flights do I have this week": "drew_parture",
+    # prices are Miles Ahead's job: Claude decides, not the flight rule
+    "check my Southwest prices": "haiku",
+    "is there a cheaper flight to Denver": "haiku",
+    "I rebooked my flight to Denver at $120": "haiku",
+    "how much did I pay for my flight on Friday": "haiku",
+    # the time here, and nothing else
+    "what time is it right now, Jarvis?": "timer",
+    "what time is it in Tokyo": "haiku",
+    "what's the time of my flight": "drew_parture",
+    # hear more / text me
+    "yes please": "hear_more",
+    # ...but not when they name something else
+    "tell me more about black holes": "haiku",
+    "text me the shopping list": "shawn_ping",
+    "text me my to do list": "multi",
+    # a question is answered, never carried out
+    "did you stop the music": "music:now",
+    "why did the music stop": "music:now",
+    "did you turn up the volume": "haiku",
+    "is it possible to turn down the music": "music:down",
+    "why don't you stop the music": "music:stop",
+    "turn it up so I know what he's saying": "music:up",
 }
 
 
@@ -181,8 +228,21 @@ class RoutingRules(unittest.TestCase):
                 failures.append(f"{text!r}: got {got}, want {want}")
         self.assertEqual(failures, [], "\n" + "\n".join(failures))
 
+    def test_every_advertised_example_reaches_its_agent(self):
+        """The phrases in registry.json are what the docs promise: a keyword
+        rule may decide them only in favour of their owner."""
+        from jarvis_core.registry import AGENTS
+        r = get_router()
+        wrong = [f"{phrase!r} ({owner['id']}) goes to {got}"
+                 for owner in AGENTS for phrase in owner.get("example_phrases", [])
+                 for got in [r.keyword_label(phrase)] if got not in (None, owner["id"])]
+        self.assertEqual(wrong, [], "\n" + "\n".join(wrong))
+
     def test_bare_yes_needs_an_offer(self):
         r = get_router()
+        self.assertTrue(r._is_hear_more("yes", "the full list", OFFERED_MORE), "the offer was only spoken")
+        self.assertTrue(r._is_text_me("Yes, please.", "the full list", "Want me to text it to you?"))
+        self.assertFalse(r._is_text_me("Yes, please.", "the full list", "Added milk."))
         self.assertTrue(r._is_hear_more("yes", OFFERED_MORE))
         self.assertFalse(r._is_hear_more("yes", "Added milk."))
         self.assertTrue(r._is_text_me("sure", "Want me to text it to you?"))

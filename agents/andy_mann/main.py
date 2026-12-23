@@ -1,4 +1,5 @@
 from flask import Flask, request, jsonify
+from jarvis_core import service
 from jarvis_core.config import TIMEZONE
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
@@ -6,11 +7,11 @@ import os
 from datetime import datetime
 
 import pytz
-import requests
  
 load_dotenv()
  
-from agent import chat, complete_tasks
+import sheets
+from agent import chat, complete_tasks, list_tasks
 from scheduler import build_weather_messages
  
 app = Flask(__name__)
@@ -19,7 +20,6 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ALLOWED_CHAT_IDS = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",")]
 GIO_CHAT_ID = os.getenv("GIO_CHAT_ID", "")
 KENZ_CHAT_ID = os.getenv("KENZ_CHAT_ID", "")
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
  
 PT = pytz.timezone(TIMEZONE)
 MAX_HISTORY = 6  # 3 exchanges
@@ -57,16 +57,7 @@ def update_history(speaker, user_message, assistant_reply):
  
  
 def send_telegram(chat_id, message):
-    url = f"{TELEGRAM_API}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
-    try:
-        resp = requests.post(url, json=payload, timeout=10)
-        if resp.status_code != 200:
-            print(f"Markdown failed: {resp.text}, retrying as plain text", flush=True)
-            payload.pop("parse_mode")
-            requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print(f"Telegram error: {e}", flush=True)
+    return service.send_telegram(TELEGRAM_TOKEN, chat_id, message)
  
  
 def send_to_all(message):
@@ -116,25 +107,26 @@ def handle_telegram_update(update):
  
 @app.route("/jarvis", methods=["POST"])
 def jarvis_handler():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
  
     data = request.get_json() or {}
     intent = data.get("intent", "")
     speaker = data.get("speaker", "gio")
-    message = data.get("params", {}).get("original_message", intent)
+    params = data.get("params", {})
+    message = params.get("original_message", intent)
     voice_mode = data.get("voice_mode", False)
     print(f"[Andy Mann] Received: {message[:80]}", flush=True)
  
     history = get_history(speaker)
  
     try:
-        # Exact task names from Jarvis (a numbered brief item): mark them in
-        # code. Anything else is a conversation for Claude.
-        names = data.get("params", {}).get("complete_tasks")
-        if names:
-            result = complete_tasks(names)
+        # Two things Jarvis asks for that need no Claude call: the tasks for an
+        # overview, and ticking off exact names (a numbered brief item)
+        if params.get("list_tasks"):
+            result = list_tasks(message)
+        elif params.get("complete_tasks"):
+            result = complete_tasks(params["complete_tasks"])
         else:
             result = chat(message, history, speaker=speaker, voice_mode=voice_mode)
         response_text = result["response_text"]
@@ -147,24 +139,20 @@ def jarvis_handler():
         return jsonify({
             "response_text": "Something went wrong with home maintenance.",
             "status": "error",
-            "tasks": [],
-            "notify_target": None
+            "tasks": []
         })
  
     return jsonify({
         "response_text": response_text,
         "voice_text": result.get("voice_text"),
         "status": result["status"],
-        "tasks": result.get("tasks", []),
-        "notify_target": None
+        "tasks": result.get("tasks", [])
     })
  
  
 @app.route("/refresh-cache", methods=["POST"])
 def refresh_cache():
-    from sheets import _load_cache, invalidate_cache
-    invalidate_cache()
-    _load_cache()
+    sheets.refresh()
     return jsonify({"status": "ok", "message": "Cache refreshed"})
  
  
@@ -185,10 +173,9 @@ scheduler.add_job(weather_check, "cron", hour=7, minute=0)
 scheduler.add_job(weather_check, "cron", hour=19, minute=0)
 scheduler.start()
  
-# Pre-warm cache at startup
+# Read the sheet at start-up, so the first request doesn't wait for it
 try:
-    from sheets import _load_cache
-    _load_cache()
+    sheets.refresh()
 except Exception as e:
     print(f"[Startup] Cache pre-warm failed: {e}", flush=True)
  

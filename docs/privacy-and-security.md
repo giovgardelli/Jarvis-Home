@@ -28,6 +28,12 @@ Each provider's own data-retention policy applies to what you send it. Review
 them, and prefer providers and account settings that don't train on your
 data or keep it longer than needed.
 
+**Door codes and passwords:** a request that looks like one is kept out of the
+household memory and of the files the [local experiments](going-local.md) learn
+from. It still goes to the services above like any other request, and stays on
+the Pi for a while in the running log (`journalctl`) and in the last few
+exchanges Jarvis keeps for follow-up questions. Better not to tell him any.
+
 ## Design choices that protect you
 
 **1. No doors into your home.** The Telegram bots *poll* Telegram for new
@@ -42,7 +48,8 @@ password-protected web page on port 8080 — again home network only. It is
 set not to store the website names it looks up ([details](../pihole/README.md#privacy)).
 
 **2. Agents only trust Jarvis.** Requests between Jarvis and the agents carry
-a shared secret (`JARVIS_SECRET`); anything without it is refused.
+a shared secret (`JARVIS_SECRET`); anything without it is refused, and so is
+everything if the secret isn't set.
 
 **3. Bots only answer your household.** Each Telegram bot has an allow-list
 (`ALLOWED_CHAT_IDS`); messages from anyone else are ignored.
@@ -56,7 +63,8 @@ small files on the Pi and the comparison happens on the Pi.
 
 **6. Secrets never touch git.** Keys live in `~/.jarvis_env` and
 `agents/<name>/.env` (both gitignored). `deploy/push_secrets_from_windows.sh`
-copies them to the Pi over ssh so they never pass through GitHub.
+copies them to the Pi over ssh so they never pass through GitHub. Error
+messages are stripped of bot tokens and API keys before they're logged.
 
 **7. Failures fail safe.** If voice ID can't analyze a voice, Jarvis asks you
 to repeat rather than assuming it's you. If routing fails, Jarvis says so
@@ -77,7 +85,7 @@ voice:
 |---|---|---|
 | **Public** | Timers, alarms, web questions, small talk, the thermostat | Anyone — guests welcome |
 | **Household** | Shopping list, home maintenance | A recognized voice, or "probably someone who lives here" |
-| **Personal** | To-do list, calendar and flights, fare tracking, "text me that", the morning brief | A confirmed voice only |
+| **Personal** | To-do list, calendar and flights, fare tracking, "text me that", messages to each other, the morning brief | A confirmed voice only |
 
 Each agent's tier is one line in `registry.json` (`"access"`), so you decide
 what counts as personal in your home.

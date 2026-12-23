@@ -22,6 +22,10 @@ import os
 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5").strip()
 REFUSAL_TEXT = "Sorry, I can't help with that one."
+# When a reply comes back empty. An agent must not pass that on: the person
+# would get silence, and the empty message would sit in the conversation that
+# is sent along with their next request
+NO_ANSWER_TEXT = "Sorry, I didn't get that. Could you say it another way?"
 
 
 def fast(extra_body=None):

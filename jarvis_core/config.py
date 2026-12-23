@@ -26,9 +26,8 @@ PLAYBACK_DEVICE = os.environ.get("JARVIS_PLAYBACK", AUDIO_OUT_DEVICE)
 AIRPLAY_FLAG = os.environ.get("JARVIS_AIRPLAY_FLAG", "/dev/shm/jarvis-airplay")
 
 # Voice ID (who is speaking). Off for now: the current far-field mic isn't
-# accurate enough. While off, every voice command is treated as
-# JARVIS_SPEAKER (default "gio"). To turn it back on, see README.md →
-# "Re-enabling voice ID".
+# accurate enough. While off, the speaker is unknown and Jarvis asks "Gio or
+# Kenz?" when it matters. To turn it back on, see docs/voice-id.md.
 VOICE_ID_ENABLED = os.environ.get("VOICE_ID_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 
 # The short "on it" / "looking into that" clip played while a request is
@@ -39,6 +38,14 @@ ACKS_ENABLED = os.environ.get("JARVIS_ACKS", "off").strip().lower() in ("1", "tr
 
 def home_path(*parts):
     return os.path.join(HOME, *parts)
+
+
+def today():
+    """Today's date where the household lives. The Pi's own clock may be set to
+    another timezone (often UTC), where it's tomorrow by the late afternoon."""
+    from datetime import datetime
+    import pytz
+    return datetime.now(pytz.timezone(TIMEZONE)).date()
 
 
 def wakeword_model_path():

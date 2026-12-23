@@ -26,9 +26,7 @@ def fake_sheets(marked):
             marked.append(name)
             return True
         return False
-    return types.SimpleNamespace(_cache={"task_library": LIBRARY, "contractors": [], "warranties": [],
-                                         "property_profile": []},
-                                 _load_cache=lambda tab=None: None,
+    return types.SimpleNamespace(get_rows=lambda tab: LIBRARY if tab == "task_library" else [],
                                  update_last_completed=update_last_completed)
 
 
@@ -95,15 +93,15 @@ class HistoryIsTodayOnly(unittest.TestCase):
             os.environ.setdefault(k, "test")
         path = os.path.join(AGENTS, agent)
         fakes = {
-            "agent": types.SimpleNamespace(chat=None, complete_tasks=None, process_message=None),
+            "agent": mock.MagicMock(),
             "scheduler": types.SimpleNamespace(build_weather_messages=None),
-            "sheets": types.SimpleNamespace(_load_cache=lambda tab=None: None),
+            "sheets": mock.MagicMock(),
         }
         with isolated_modules(fakes=fakes, path=path, drop=("main",)):
             return load_file(os.path.join(path, "main.py"), f"{agent}_main_history_test")
 
     def test_yesterdays_exchanges_are_dropped(self):
-        for agent in ("andy_mann", "will_due"):
+        for agent in ("andy_mann", "will_due", "shawn_ping"):
             with self.subTest(agent=agent):
                 main = self.load_main(agent)
                 days = [date(2026, 3, 14)]

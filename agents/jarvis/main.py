@@ -1,41 +1,26 @@
 import os
 from jarvis_core.config import TIMEZONE
-import io
 import json
-import random
 import threading
+import time
+import traceback
 import requests
 from datetime import datetime
 import pytz
 from flask import Flask, request, jsonify
-from speaker import identify_speaker
+from speaker import get_chat_id, identify_speaker
 from agent import jarvis_respond
-from jarvis_core import llm, memory, state
+from jarvis_core import household, llm, memory, service, state
+from jarvis_core.registry import agent as registry_agent
+from jarvis_core.service import redact
 
 app = Flask(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-STT_ENABLED = os.environ.get("STT_ENABLED", "false").lower() == "true"
-TTS_ENABLED = os.environ.get("TTS_ENABLED", "false").lower() == "true"
-
-ACKS = ["On it.", "Looking into that.", "One moment.", "Let me check."]
-ACK_FILES = {
-    "On it.": "acks/on_it.mp3",
-    "Looking into that.": "acks/looking_into_that.mp3",
-    "One moment.": "acks/one_moment.mp3",
-    "Let me check.": "acks/let_me_check.mp3",
-    "Right away.": "acks/right_away.mp3",
-}
-
-# Morning briefing audio stays in memory — it's regenerated daily at 7am,
-# so redeploy loss is acceptable (text brief is persisted via task_sources)
-daily_summary = {
-    "gio": {"text": None, "audio": None, "date": None},
-    "kenz": {"text": None, "audio": None, "date": None},
-}
-first_audio_used = {"gio": False, "kenz": False}
+# speaker -> today's brief: {"text", "audio_text" (the short spoken version),
+# "date"}. In memory only: it's rebuilt every day at 7am.
+daily_summary = {}
 
 
 def pt_today():
@@ -43,22 +28,64 @@ def pt_today():
 
 
 def send_message(chat_id, text):
+    return service.send_telegram(TELEGRAM_TOKEN, chat_id, text)
+
+
+# systemd loads ~/.jarvis_env only when the service starts, so editing it has
+# no effect until a restart — the auth alert says so when that's the case.
+ENV_FILE = os.path.expanduser("~/.jarvis_env")
+STARTED_AT = time.time()
+
+
+def _explain_google_error(status, err, desc):
+    """Which setting to fix for a token-endpoint error, followed by Google's
+    own words. invalid_client covers two different faults (a client ID Google
+    doesn't know, or the wrong secret); only the description tells them apart."""
+    if err == "invalid_grant":
+        hint = "the refresh token is expired or revoked — a NEW token is needed"
+    elif err == "invalid_client" and "not found" in desc.lower():
+        hint = ("Google doesn't recognise `GOOGLE_CLIENT_ID` — the OAuth client was deleted, "
+                "is mistyped, or belongs to another Google Cloud project")
+    elif err == "invalid_client" and "unauthorized" in desc.lower():
+        hint = "`GOOGLE_CLIENT_SECRET` doesn't match `GOOGLE_CLIENT_ID`"
+    elif err == "invalid_client":
+        hint = "Google rejected the client — check `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`"
+    elif err == "unauthorized_client":
+        hint = ("the refresh token was issued to a different OAuth client — take all three "
+                "`GOOGLE_*` values from the same token.json")
+    elif err == "invalid_request":
+        hint = "malformed request — usually a blank/garbled env var, NOT a real expiry"
+    elif status >= 500:
+        return f"Google server error {status} — transient, not our credentials"
+    else:
+        hint = "unexpected answer from Google"
+    said = f'`{err}` "{desc}"' if desc else f"`{err}`"
+    return f"{hint} (Google said: {said})"
+
+
+def _env_reload_note():
+    """Extra line for the alert when ~/.jarvis_env changed after this service
+    started: the fix may already be in the file, just not loaded yet."""
     try:
-        resp = requests.post(f"{TELEGRAM_API}/sendMessage", json={
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "Markdown"
-        }, timeout=10)
-        if resp.status_code != 200:
-            print(f"[Telegram] Markdown send failed: {resp.text}, retrying as plain text", flush=True)
-            resp2 = requests.post(f"{TELEGRAM_API}/sendMessage", json={
-                "chat_id": chat_id,
-                "text": text
-            }, timeout=10)
-            if resp2.status_code != 200:
-                print(f"[Telegram] Plain text send also failed: {resp2.text}", flush=True)
-    except Exception as e:
-        print(f"[Telegram] send_message error: {e}", flush=True)
+        edited = os.path.getmtime(ENV_FILE)
+    except OSError:
+        return ""
+    if edited <= STARTED_AT:
+        return ""
+
+    def when(ts):
+        return datetime.fromtimestamp(ts, pytz.timezone(TIMEZONE)).strftime("%b %d %H:%M")
+    return (f"\n\nNote: `~/.jarvis_env` was edited ({when(edited)}) after this service started "
+            f"({when(STARTED_AT)}), so it is still using the old values. Restart it first: "
+            "`systemctl --user restart jarvis 'jarvis-*'`")
+
+
+def _alert_auth_failure(reason):
+    reason += _env_reload_note()
+    gio_chat_id = os.environ.get("GIO_CHAT_ID")
+    if gio_chat_id:
+        send_message(gio_chat_id, f"⚠️ Google auth check failed: {reason}")
+    return False, reason
 
 
 def check_google_auth():
@@ -66,9 +93,10 @@ def check_google_auth():
     Validate the Google OAuth refresh token and alert ONLY on a genuine
     credential failure. Distinguishes root causes so the alert (and logs)
     tell you what actually broke instead of a generic 'expired' message.
+    A network problem or a Google outage is only logged: nothing to fix.
+    Returns (ok, reason) for /auth-check.
     """
     print("[Auth Check] Running Google auth health check...", flush=True)
-    import time
 
     client_id = os.environ.get("GOOGLE_CLIENT_ID", "")
     client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "")
@@ -83,15 +111,13 @@ def check_google_auth():
     if not refresh_token:
         missing.append("GOOGLE_REFRESH_TOKEN")
     if missing:
-        msg = f"config error — these env vars are missing on the Jarvis service: {', '.join(missing)}"
-        print(f"[Auth Check] {msg}", flush=True)
-        gio_chat_id = os.environ.get("GIO_CHAT_ID")
-        if gio_chat_id:
-            send_message(gio_chat_id, f"⚠️ Google auth {msg}. This is a setup issue, not an expired token.")
-        return
+        reason = (f"config error — these env vars are missing on the Jarvis service: {', '.join(missing)}. "
+                  "This is a setup issue, not an expired token.")
+        print(f"[Auth Check] {reason}", flush=True)
+        return _alert_auth_failure(reason)
 
     # ── Live check with retries, classifying each failure ──
-    last_reason = "unknown"
+    last_reason, ours_to_fix = "unknown", False
     for attempt in range(3):
         try:
             resp = requests.post(
@@ -106,162 +132,38 @@ def check_google_auth():
             )
             if resp.status_code == 200:
                 print("[Auth Check] Token is valid.", flush=True)
-                return
+                return True, "token is valid"
 
             # Classify the 4xx/5xx so logs explain themselves
             try:
                 body = resp.json()
-                err = body.get("error", "")
-                desc = body.get("error_description", "")
+                err = body.get("error") or ""
+                desc = body.get("error_description") or ""
             except Exception:
                 err, desc = "unparseable", resp.text[:150]
-
-            if err == "invalid_grant":
-                last_reason = "token is expired or revoked (invalid_grant) — a NEW token is needed"
-            elif err == "invalid_request":
-                last_reason = f"malformed request ({desc}) — usually a blank/garbled env var, NOT a real expiry"
-            elif err == "invalid_client":
-                last_reason = "client ID/secret mismatch (invalid_client) — check those two env vars"
-            elif resp.status_code >= 500:
-                last_reason = f"Google server error {resp.status_code} — transient, not our credentials"
-            else:
-                last_reason = f"{err}: {desc}"
+            last_reason = _explain_google_error(resp.status_code, err, desc)
+            ours_to_fix = resp.status_code < 500 and resp.status_code != 429
 
             print(f"[Auth Check] Attempt {attempt+1} failed [{resp.status_code}]: {last_reason}", flush=True)
 
         except Exception as e:
-            last_reason = f"network error contacting Google: {e}"
+            last_reason, ours_to_fix = f"network error contacting Google: {e}", False
             print(f"[Auth Check] Attempt {attempt+1} {last_reason}", flush=True)
 
         if attempt < 2:
             time.sleep(3)
 
     # ── All 3 attempts failed — alert with the specific reason ──
-    gio_chat_id = os.environ.get("GIO_CHAT_ID")
-    if gio_chat_id:
-        send_message(gio_chat_id, f"⚠️ Google auth check failed: {last_reason}")
-
-def send_voice(chat_id, audio_bytes: bytes):
-    requests.post(
-        f"{TELEGRAM_API}/sendVoice",
-        data={"chat_id": chat_id},
-        files={"voice": ("reply.mp3", io.BytesIO(audio_bytes), "audio/mpeg")},
-        timeout=30
-    )
+    return _alert_auth_failure(last_reason) if ours_to_fix else (False, last_reason)
 
 
-def get_file_bytes(file_id: str) -> bytes:
-    file_info = requests.get(f"{TELEGRAM_API}/getFile?file_id={file_id}").json()
-    file_path = file_info["result"]["file_path"]
-    file_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
-    return requests.get(file_url, timeout=30).content
-
-
-def play_ack(chat_id):
-    ack_text = random.choice(ACKS)
-    ack_file = ACK_FILES.get(ack_text)
-    if TTS_ENABLED and ack_file and os.path.exists(ack_file):
-        with open(ack_file, "rb") as f:
-            send_voice(chat_id, f.read())
-    else:
-        send_message(chat_id, ack_text)
-
-
-def make_speakable(text: str, speaker: str) -> str:
-    import anthropic
-    name = "Gio" if speaker == "gio" else "Kenz"
-    prompt = (
-        "Rewrite the following message so it sounds natural when spoken aloud. "
-        "Remove all markdown, bullet points, asterisks, and headers. "
-        "Convert lists into natural flowing sentences. "
-        "Be concise. Do not add new information. "
-        "Address the person as " + name + " if needed.\n\n"
-        "Message:\n" + text
-    )
-    c = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    resp = c.messages.create(
-        model=llm.MODEL,
-        max_tokens=400,
-        messages=[{"role": "user", "content": prompt}],
-        extra_body=llm.fast(),
-    )
-    return llm.text(resp)
-
-
-def generate_tts(text: str) -> bytes:
-    from tts import synthesize
-    return synthesize(text)
-
-
-def deliver_response(chat_id, response_text, speaker, voice_mode, force_text=False):
-    if force_text:
-        send_message(chat_id, response_text)
-        return
-    if voice_mode and TTS_ENABLED:
-        try:
-            speakable = make_speakable(response_text, speaker)
-            print(f"[TTS] Speakable: {speakable}")
-            audio_bytes = generate_tts(speakable)
-            print(f"[TTS] Got {len(audio_bytes)} bytes, sending voice...")
-            send_voice(chat_id, audio_bytes)
-            print(f"[TTS] Voice sent successfully")
-        except Exception as e:
-            import traceback
-            print(f"[TTS] Error: {e}")
-            print(traceback.format_exc())
-            send_message(chat_id, response_text)
-    else:
-        send_message(chat_id, response_text)
-
-
-def build_briefing_intro(user_input: str, speaker: str) -> str:
-    """Generate a contextual 1-sentence intro before the morning briefing."""
-    import anthropic
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    name = "Gio" if speaker == "gio" else "Kenz"
-    greeting = "morning" if datetime.now(pytz.timezone(TIMEZONE)).hour < 12 else "afternoon"
-    prompt = (
-        "Generate a single natural spoken sentence to introduce a morning briefing to " + name + ". "
-        "The user just asked: \"" + user_input + "\". "
-        "Acknowledge their request briefly and transition to the briefing. "
-        "Examples: "
-        "'I'll get to that in a moment, but first here's your morning briefing.' "
-        "'On it — but let me start with your morning update.' "
-        "'Good " + greeting + "! Before I answer that, here's what's ahead today.' "
-        "Be natural and varied. One sentence only. No markdown."
-    )
-    resp = client.messages.create(
-        model=llm.MODEL,
-        max_tokens=120,
-        messages=[{"role": "user", "content": prompt}],
-        extra_body=llm.fast(),
-    )
-    return llm.text(resp)
-
-
-def process_message(chat_id: int, text: str, speaker: str, voice_mode: bool):
+def process_message(chat_id: int, text: str, speaker: str):
     """Runs in background thread."""
     try:
-        today = pt_today()
         # Persistent state — survives redeploys
         history = state.get_history(chat_id)
         last_full = state.get_last_full(chat_id)
         task_sources = state.get_task_sources(speaker)
-
-        # Morning briefing — play on first audio interaction of the day
-        summary = daily_summary.get(speaker, {})
-        if (voice_mode and
-                not first_audio_used.get(speaker, False) and
-                summary.get("audio") and
-                summary.get("date") == today):
-            try:
-                intro_text = build_briefing_intro(text, speaker)
-                intro_audio = generate_tts(intro_text)
-                send_voice(chat_id, intro_audio)
-                send_voice(chat_id, summary["audio"])
-                first_audio_used[speaker] = True
-            except Exception as e:
-                print(f"[Briefing] Error playing summary: {e}")
 
         print(f"[Jarvis] {speaker} said: {text[:100]}", flush=True)
 
@@ -269,7 +171,6 @@ def process_message(chat_id: int, text: str, speaker: str, voice_mode: bool):
             user_input=text,
             speaker=speaker,
             chat_id=chat_id,
-            voice_mode=voice_mode,
             history=history,
             last_full_response=last_full,
             task_sources=task_sources
@@ -277,26 +178,25 @@ def process_message(chat_id: int, text: str, speaker: str, voice_mode: bool):
 
         response_text = result.get("response_text", "")
         full_response = result.get("full_response", response_text)
-        force_text = result.get("force_text", False)
 
         print(f"[Jarvis] Response: {response_text[:100]}", flush=True)
 
         if not response_text:
             return
 
-        # Persist updated state
+        # Persist updated state. Read again first: another message in this chat
+        # may have been answered in the meantime
+        history = state.get_history(chat_id)
         history.append({"role": "user", "content": text})
         history.append({"role": "assistant", "content": response_text})
         state.set_history(chat_id, history)
         state.set_last_full(chat_id, full_response)
         memory.record_exchange(text, response_text, "telegram", speaker)
 
-        deliver_response(chat_id, response_text, speaker, voice_mode, force_text)
+        send_message(chat_id, response_text)
 
-    except Exception as e:
-        import traceback
-        print(f"[process_message] Error: {e}")
-        print(traceback.format_exc())
+    except Exception:
+        print(f"[process_message] Error: {redact(traceback.format_exc())}", flush=True)
         send_message(chat_id, "Something went wrong. Please try again.")
 
 
@@ -316,30 +216,11 @@ def handle_telegram_update(update):
     if text:
         threading.Thread(
             target=process_message,
-            args=(chat_id, text, speaker, False)
+            args=(chat_id, text, speaker)
         ).start()
-        return
-
-    voice = message.get("voice")
-    if voice and STT_ENABLED:
-        try:
-            play_ack(chat_id)
-            audio_bytes = get_file_bytes(voice["file_id"])
-            from stt import transcribe
-            transcript = transcribe(audio_bytes)
-            print(f"[STT] Transcript: {transcript}")
-            if transcript:
-                threading.Thread(
-                    target=process_message,
-                    args=(chat_id, transcript, speaker, True)
-                ).start()
-        except Exception as e:
-            print(f"[STT] Error: {e}")
-            send_message(chat_id, "Sorry, I couldn't process that voice message.")
-        return
-
-    if voice and not STT_ENABLED:
-        send_message(chat_id, "Voice messages aren't enabled yet. Send me text for now.")
+    elif message.get("voice"):
+        send_message(chat_id, "I can only read typed messages here. The microphone on your phone's "
+                              "keyboard types what you say.")
 
 
 @app.route("/morning-briefing", methods=["POST", "GET"])
@@ -365,113 +246,125 @@ def learned_note(speaker):
             + "\nReply \"forget …\" if any of these are wrong.")
 
 
+def refresh_sheet_caches():
+    """The agents keep their sheets in memory: start the day from fresh copies,
+    with any row edited by hand."""
+    for agent_id in ("will_due", "shawn_ping", "andy_mann"):
+        entry = registry_agent(agent_id)
+        if not entry:
+            continue  # not installed
+        try:
+            requests.post(entry["endpoint"].rsplit("/", 1)[0] + "/refresh-cache", timeout=30,
+                          headers={"X-Jarvis-Secret": os.environ.get("JARVIS_SECRET", "")}).raise_for_status()
+            print(f"[Briefing] Cache refreshed: {agent_id}", flush=True)
+        except Exception as e:
+            print(f"[Briefing] Cache refresh failed for {agent_id}: {e}", flush=True)
+
+
 def run_morning_briefing():
     from agent import get_morning_data
     import anthropic
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    today = pt_today()
 
-    print("[Briefing] Starting morning briefing...")
-
-    cache_agents = [
-        "http://127.0.0.1:5004/refresh-cache",  # will_due
-        "http://127.0.0.1:5003/refresh-cache",  # shawn_ping
-        "http://127.0.0.1:5001/refresh-cache",  # andy_mann
-    ]
-    for url in cache_agents:
-        try:
-            requests.post(url, headers={"X-Jarvis-Secret": os.environ.get("JARVIS_SECRET", "")}, timeout=30)
-            print(f"[Briefing] Cache refreshed: {url}", flush=True)
-        except Exception as e:
-            print(f"[Briefing] Cache refresh failed {url}: {e}", flush=True)
-
+    print("[Briefing] Starting morning briefing...", flush=True)
+    refresh_sheet_caches()
     data = get_morning_data()
 
-    # Persist raw per-agent sources — survives redeploys now
-    raw_sources = data.get("raw_sources", {})
-    for speaker in ["gio", "kenz"]:
-        state.set_task_sources(speaker, raw_sources.get(speaker, {}))
-    print(f"[Briefing] Task sources persisted for same-day lookup", flush=True)
+    # Which list each task is on: "I cleaned the gutters" then goes to the right one
+    for speaker in ("gio", "kenz"):
+        state.set_task_sources(speaker, {agent_id: "\n".join(t["task"] for t in data[speaker]["tasks"]
+                                                              if t["list"] == agent_id)
+                                         for agent_id in ("will_due", "andy_mann")})
+    print("[Briefing] Task sources persisted for same-day lookup", flush=True)
 
-    for speaker in ["gio", "kenz"]:
-        name = "Gio" if speaker == "gio" else "Kenz"
-        chat_id = os.environ.get("GIO_CHAT_ID" if speaker == "gio" else "KENZ_CHAT_ID")
+    for speaker in ("gio", "kenz"):
+        try:
+            send_brief(speaker, data, client)
+        except Exception:
+            # One person's brief failing must not cost the other theirs
+            print(f"[Briefing] Failed for {speaker}: {redact(traceback.format_exc())}", flush=True)
+            send_message(get_chat_id(speaker), "⚠️ I couldn't put your morning brief together today. "
+                                               "Ask me what you have today and I'll try again.")
+    print("[Briefing] Morning briefing complete.", flush=True)
 
-        # Tasks are numbered in code (agent.render_brief) so a reply of
-        # "1 is done" can find them: the numbered list is kept for today
-        from agent import BRIEF_SCHEMA, brief_prompt, render_brief
+
+def send_brief(speaker, data, client):
+    """Write one person's brief, text it to them and keep it for the speaker."""
+    from agent import BRIEF_SCHEMA, brief_prompt, render_brief
+    name, chat_id, today = household.display_name(speaker), get_chat_id(speaker), pt_today()
+
+    try:
         resp = client.messages.create(
             model=llm.MODEL,
             max_tokens=900,
             extra_body=llm.fast({"output_config": {"format": {"type": "json_schema", "schema": BRIEF_SCHEMA}}}),
-            messages=[{"role": "user", "content": brief_prompt(name, data.get(speaker, "No data available"))}]
+            messages=[{"role": "user", "content": brief_prompt(name, data[speaker])}]
         )
-        try:
-            text_summary, items = render_brief(json.loads(llm.text(resp)))
-        except (ValueError, KeyError, TypeError) as e:
-            print(f"[Briefing] Brief for {name} wasn't valid JSON ({e}) — sending it unnumbered", flush=True)
-            text_summary, items = llm.text(resp), []
-        state.set_brief_items(speaker, {"date": today.isoformat(), "items": items})
+        text_summary, items = render_brief(json.loads(llm.text(resp)), name, data[speaker])
+    except Exception as e:
+        print(f"[Briefing] Claude couldn't write {name}'s brief, sending the plain one: {redact(e)}", flush=True)
+        text_summary, items = render_brief({}, name, data[speaker])
+    # Tasks are numbered in code so a reply of "1 is done" can find them: the
+    # numbered list is kept for today
+    state.set_brief_items(speaker, {"date": today.isoformat(), "items": items})
 
-        if chat_id:
-            message_text = text_summary
-            # Model upgrade/deprecation advisory (Telegram only, Gio only, only
-            # on days the check found something) — kept out of the spoken brief
-            if speaker == "gio":
-                from model_watch import todays_advisory
-                advisory = todays_advisory()
-                if advisory:
-                    message_text += "\n\n🔧 *Model check:*\n" + advisory
-            message_text += memory.reminder_note(speaker)
-            message_text += learned_note(speaker)
-            send_message(chat_id, message_text)
-            print(f"[Briefing] Sent text summary to {name}")
-            # Persist the brief into conversation history
-            history = state.get_history(chat_id)
-            history.append({
-                "role": "assistant",
-                "content": f"[Morning brief]: {text_summary}"
-            })
-            state.set_history(chat_id, history)
+    if chat_id:
+        message_text = text_summary
+        # Model upgrade/deprecation advisory (Telegram only, Gio only, only
+        # on days the check found something) — kept out of the spoken brief
+        if speaker == "gio":
+            from model_watch import todays_advisory
+            advisory = todays_advisory()
+            if advisory:
+                message_text += "\n\n🔧 *Model check:*\n" + advisory
+        message_text += memory.reminder_note(speaker)
+        message_text += learned_note(speaker)
+        sent = send_message(chat_id, message_text)
+        print(f"[Briefing] Text summary for {name}: {'sent' if sent else 'NOT sent'}", flush=True)
+        # Persist the brief into conversation history
+        history = state.get_history(chat_id)
+        history.append({
+            "role": "assistant",
+            "content": f"[Morning brief]: {text_summary}"
+        })
+        state.set_history(chat_id, history)
 
+    # The Pi fetches this and makes the audio itself (/get-brief-text)
+    daily_summary[speaker] = {
+        "text": text_summary,
+        "audio_text": spoken_brief(speaker, text_summary, client),
+        "date": today,
+    }
+    print(f"[Briefing] Spoken version stored for {name}", flush=True)
+
+
+def spoken_brief(speaker, text_summary, client):
+    """The 40-word version the speaker reads out; the written one if that fails."""
+    try:
         reminders = memory.reminders_for(speaker) if memory.ENABLED else []
         audio_prompt = (
-            "Rewrite this morning briefing as a very short spoken summary for " + name + ". "
+            "Rewrite this morning briefing as a very short spoken summary for " + household.display_name(speaker) + ". "
             "Maximum 40 words. Natural speech, no markdown. "
             "Just the most important thing or two — flights first if any, then top task.\n\n"
             + ("Start with these reminders, briefly (no emoji): " + " ".join(reminders) + "\n\n"
                if reminders else "")
             + text_summary
         )
-        audio_resp = client.messages.create(
+        resp = client.messages.create(
             model=llm.MODEL,
             max_tokens=140,
             extra_body=llm.fast(),
             messages=[{"role": "user", "content": audio_prompt}]
         )
-        audio_text = llm.text(audio_resp)
-
-        try:
-            from tts import synthesize
-            audio_bytes = synthesize(audio_text)
-            daily_summary[speaker] = {
-                "text": text_summary,
-                "audio": audio_bytes,
-                "audio_text": audio_text,
-                "date": today
-            }
-            first_audio_used[speaker] = False
-            print(f"[Briefing] Audio summary stored for {name}")
-        except Exception as e:
-            print(f"[Briefing] TTS error for {name}: {e}")
-
-    print("[Briefing] Morning briefing complete.")
+        return llm.text(resp)
+    except Exception as e:
+        print(f"[Briefing] No spoken version for {speaker}, the written one will be read out: {e}", flush=True)
+        return text_summary
 
 
 @app.route("/get-brief-text", methods=["POST"])
 def get_brief_text():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
 
     speaker = (request.get_json() or {}).get("speaker", "gio")
@@ -484,30 +377,25 @@ def get_brief_text():
     # before today's 7am briefing has finished generating)
     return jsonify({
         "brief_text": summary["text"],
-        "brief_audio_text": summary.get("audio_text", summary["text"]),
-        "date": summary["date"].isoformat() if summary.get("date") else None
+        "brief_audio_text": summary["audio_text"],
+        "date": summary["date"].isoformat()
     })
 
 
 @app.route("/send-text", methods=["POST"])
 def send_text():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
     data = request.get_json() or {}
-    text = data.get("text", "")
-    speaker = data.get("speaker", "gio")
-    chat_id = os.environ.get("GIO_CHAT_ID" if speaker == "gio" else "KENZ_CHAT_ID")
-    if chat_id and text:
-        send_message(chat_id, text)
-    return jsonify({"status": "sent"})
+    if send_message(get_chat_id(data.get("speaker", "gio")), data.get("text", "")):
+        return jsonify({"status": "sent"})
+    return jsonify({"status": "failed"}), 502     # the Pi then says it couldn't be sent
 
 
 @app.route("/model-check", methods=["POST"])
 def model_check():
     """Run the model check now and send the result to Gio (for testing)."""
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
     from model_watch import run_model_watch
     advisory = run_model_watch()
@@ -524,8 +412,12 @@ def health():
 
 @app.route("/auth-check", methods=["POST", "GET"])
 def auth_check():
-    check_google_auth()
-    return jsonify({"status": "ok"})
+    """Run the Google auth check now: 200 if the token works, else 503 with
+    the reason (also sent to Gio on Telegram)."""
+    ok, reason = check_google_auth()
+    if ok:
+        return jsonify({"status": "ok"})
+    return jsonify({"status": "failed", "reason": reason}), 503
 
 
 @app.route("/")

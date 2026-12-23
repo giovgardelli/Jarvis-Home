@@ -1,10 +1,15 @@
 from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 import os
-import requests
+from datetime import datetime
+from jarvis_core import service
+from jarvis_core.config import TIMEZONE
+
+import pytz
 
 load_dotenv()
 
+import sheets
 from agent import process_message
 
 app = Flask(__name__)
@@ -13,12 +18,13 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GIO_CHAT_ID = os.getenv("GIO_CHAT_ID", "")
 KENZ_CHAT_ID = os.getenv("KENZ_CHAT_ID", "")
 ALLOWED_CHAT_IDS = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",")]
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
+PT = pytz.timezone(TIMEZONE)
 MAX_HISTORY = 6  # 3 exchanges
 
 # Shared conversation history keyed by speaker ("gio" or "kenz")
 agent_histories = {"gio": [], "kenz": []}
+history_day = {}      # speaker -> the date its history is from
 
 
 def get_speaker(chat_id):
@@ -37,8 +43,18 @@ def get_sender_name(chat_id):
     return "Unknown"
 
 
+def get_history(speaker):
+    """Today's exchanges only. The history carries no dates, so yesterday's
+    "Added milk" would read as current and can contradict the list."""
+    today = datetime.now(PT).date()
+    if history_day.get(speaker) != today:
+        history_day[speaker] = today
+        agent_histories[speaker] = []
+    return agent_histories[speaker]
+
+
 def update_history(speaker, user_message, assistant_reply):
-    history = agent_histories.get(speaker, [])
+    history = get_history(speaker)
     history.append({"role": "user", "content": user_message})
     history.append({"role": "assistant", "content": assistant_reply})
     if len(history) > MAX_HISTORY:
@@ -47,16 +63,7 @@ def update_history(speaker, user_message, assistant_reply):
 
 
 def send_telegram(chat_id, message):
-    url = f"{TELEGRAM_API}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
-    try:
-        resp = requests.post(url, json=payload, timeout=10)
-        if resp.status_code != 200:
-            print(f"[Telegram] Markdown failed: {resp.text}, retrying plain", flush=True)
-            payload.pop("parse_mode")
-            requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print(f"Telegram error: {e}", flush=True)
+    return service.send_telegram(TELEGRAM_TOKEN, chat_id, message)
 
 
 @app.route("/")
@@ -87,10 +94,10 @@ def handle_telegram_update(update):
     if not speaker:
         return
 
-    history = agent_histories.get(speaker, [])
+    history = get_history(speaker)
 
     try:
-        result = process_message(text, sender_name, history=history)
+        result = process_message(text, sender_name, history=history, own_chat=True)
         reply = result["response_text"]
         update_history(speaker, text, reply)
         send_telegram(chat_id, reply)
@@ -103,8 +110,7 @@ def handle_telegram_update(update):
 
 @app.route("/jarvis", methods=["POST"])
 def jarvis_handler():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
 
     data = request.get_json() or {}
@@ -112,16 +118,15 @@ def jarvis_handler():
     speaker = data.get("speaker", "gio")
     voice_mode = data.get("voice_mode", False)
     sender_name = "Gio" if speaker == "gio" else "Kenz"
-    chat_id = GIO_CHAT_ID if speaker == "gio" else KENZ_CHAT_ID
     message = data.get("params", {}).get("original_message", intent)
     print(f"[Shawn Ping] Received: {message[:80]}", flush=True)
 
-    history = agent_histories.get(speaker, [])
+    history = get_history(speaker)
 
     try:
-        result = process_message(message, sender_name, voice_mode=voice_mode, chat_id=chat_id, history=history)
+        result = process_message(message, sender_name, voice_mode=voice_mode, history=history)
         response_text = result["response_text"]
-        update_history(speaker, message, response_text)
+        update_history(speaker, message, result.get("voice_text") or response_text)
         print(f"[Shawn Ping] status={result['status']} | {response_text[:80]}", flush=True)
     except Exception as e:
         import traceback
@@ -129,31 +134,24 @@ def jarvis_handler():
         print(traceback.format_exc(), flush=True)
         return jsonify({
             "response_text": "Something went wrong with the shopping list.",
-            "status": "error",
-            "items": [],
-            "notify_target": None
+            "status": "error"
         })
 
     return jsonify({
         "response_text": response_text,
         "voice_text": result.get("voice_text"),
-        "status": result["status"],
-        "items": result.get("items", []),
-        "notify_target": None
+        "status": result["status"]
     })
 
 
 @app.route("/refresh-cache", methods=["POST"])
 def refresh_cache():
-    from sheets import _load_cache, invalidate_cache
-    invalidate_cache()
-    _load_cache()
+    sheets.cache.refresh()
     return jsonify({"status": "ok", "message": "Cache refreshed"})
 
 
-# Pre-warm cache at startup
+# Read the sheet at start-up, so the first request doesn't wait for it
 try:
-    from sheets import _load_cache
-    _load_cache()
+    sheets.cache.refresh()
 except Exception as e:
     print(f"[Startup] Cache pre-warm failed: {e}", flush=True)

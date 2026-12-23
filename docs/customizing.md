@@ -6,13 +6,18 @@ to "edit a prompt".
 
 ## 1. Settings (no code)
 
+Names in CAPITALS are settings in `~/.jarvis_env`, written `export NAME=value`
+(without `export`, the voice service may not see them). Restart Jarvis after
+a change.
+
 | What | Where |
 |---|---|
 | Who lives here, how to say their names, spellings speech-to-text gets wrong | `household.json` |
-| Timezone (briefs, alarms, flight times) | `JARVIS_TIMEZONE` in `~/.jarvis_env` (e.g. `Europe/Rome`) |
+| Timezone (briefs, alarms, flight times) | `JARVIS_TIMEZONE` (e.g. `Europe/Rome`) |
 | Microphone and speaker | `JARVIS_MIC_NAME`, `JARVIS_AUDIO_OUT` |
 | Where runtime files live | `JARVIS_HOME` (default: your home folder) |
 | Web-answer model | `GEMINI_MODEL` |
+| The route you usually fly, for fare tracking | `USUAL_ROUTE` in `agents/miles_ahead/.env` — see [Miles Ahead](../agents/miles_ahead/README.md) |
 | Radio presets ("play some jazz") | `stations.json` — see [music.md](music.md) |
 | Voice ID on/off and thresholds | `VOICE_ID_ENABLED`, `VOICE_ID_CONFIRMED`, `VOICE_ID_UNCERTAIN` — see [voice-id.md](voice-id.md) |
 | Local routing classifier / local speech-to-text | `ROUTER_CLASSIFIER`, `LOCAL_STT` — see [going-local.md](going-local.md) |
@@ -54,10 +59,15 @@ Each agent in `registry.json` has:
    - `voice_text` (optional): a short spoken version. Use
      `jarvis_core.voice.VOICE_INSTRUCTION` / `split_voice` to get it from the
      same Claude call; otherwise the router shortens long replies for you.
-   - `status` (optional): `"list"` with a `tasks` array lets multi-agent
-     answers be combined in code; `"not_found"` enables the "try the other list" retry;
+   - `status` (optional): `"not_found"` enables the "try the other list" retry;
      `"question"` with an `answers` list ("upstairs", "downstairs") sends a short
-     reply containing one of them back to this agent.
+     reply containing one of them back to this agent; `"error"` says it
+     couldn't be done, so an overview names the agent that's missing.
+   - Agents with tasks (Will Due, Andy Mann) are asked two more things, best
+     answered in code: `params.list_tasks` → the tasks `original_message` is
+     about, as `"status": "list"` with `"tasks"`: `{"task", "due": "2026-12-25"
+     or null, "owner", "home": true for maintenance}`; and
+     `params.complete_tasks` → mark these exact names done (`"completed"`).
 3. Add it to `registry.json` with a one-line `routing_hint` — the router's
    prompt and its list of allowed destinations are built from the registry.
 4. Add phrases to `tests/test_router_rules.py` if you add keyword shortcuts.
@@ -95,4 +105,5 @@ both chat-id settings at yourself, or simplify the prompts.
 | Flight heads-up window (skips 7–9am flights on the day) | `morning_flight_check()` in `agents/drew_parture/main.py` |
 | Fare-drop threshold (alerts only if savings > $5) | `MIN_SAVINGS_TO_ALERT` in `agents/miles_ahead/checker.py` |
 | Model check every 14 days | `CHECK_EVERY_DAYS` in `agents/jarvis/model_watch.py` |
-| Wake word sensitivity | `score > 0.6` in `jarvis-pi.py` |
+| Wake word sensitivity | `WAKEWORD_THRESHOLD` in `jarvis-pi.py` |
+| How long an alarm rings (10 min), and the quiet between rings (5 s) | `RING_FOR_SECONDS` / `RING_PAUSE_SECONDS` in `timer_manager.py` |

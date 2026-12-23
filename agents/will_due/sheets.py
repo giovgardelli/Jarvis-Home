@@ -1,97 +1,112 @@
+import calendar
 import os
+from datetime import timedelta
 import gspread
-from datetime import date
-
-# ── Cache ─────────────────────────────────────────────────────────────────────
-_tasks_cache = None
-
-def _load_cache():
-    global _tasks_cache
-    _tasks_cache = get_sheet().worksheet("Tasks").get_all_records()
-    print(f"[Cache] Will Due: loaded {len(_tasks_cache)} tasks", flush=True)
-    return _tasks_cache
-
-def invalidate_cache():
-    global _tasks_cache
-    _tasks_cache = None
-    print("[Cache] Will Due: cache cleared", flush=True)
-
-def get_tasks():
-    global _tasks_cache
-    if _tasks_cache is None:
-        return _load_cache()
-    return _tasks_cache
+from jarvis_core.config import today
+from jarvis_core.sheet_cache import SheetCache
+from jarvis_core.task_list import parse_date
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
-_spreadsheet = None
+_tasks_ws = None
 
-def get_sheet():
-    """Open the spreadsheet once per process and reuse it (same approach as
-    Miles Ahead). Re-authorizing and re-opening on every call added several
-    Google round-trips per request and tripped the per-minute read quota."""
-    global _spreadsheet
-    if _spreadsheet is None:
+def _tasks():
+    """The 'Tasks' tab, opened once per process and reused (same approach as
+    Miles Ahead). Re-opening it on every call added several Google round-trips
+    per request and tripped the per-minute read quota."""
+    global _tasks_ws
+    if _tasks_ws is None:
         from jarvis_core.google_auth import get_credentials
-        creds = get_credentials()
-        client = gspread.authorize(creds)
-        _spreadsheet = client.open_by_key(os.getenv("GOOGLE_SHEET_ID"))
-    return _spreadsheet
+        client = gspread.authorize(get_credentials())
+        _tasks_ws = client.open_by_key(os.getenv("GOOGLE_SHEET_ID")).worksheet("Tasks")
+    return _tasks_ws
 
-# ── Reads (all use cache) ─────────────────────────────────────────────────────
-def get_next_id():
-    tasks = get_tasks()
-    if not tasks:
-        return 1
-    return max(int(t.get("ID", 0)) for t in tasks) + 1
+def _int(value, default=0):
+    """A number from the sheet. Rows typed in by hand can leave it blank."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
-def get_filtered_tasks(owners=None):
-    tasks = get_tasks()
-    if owners:
-        tasks = [t for t in tasks if t.get("Owner", "") in owners]
-    tasks = [t for t in tasks if t.get("Status", "") != "Done"]
-    tasks.sort(key=lambda x: int(x.get("Priority Score", 5)))
-    return tasks
+# ── Reads ─────────────────────────────────────────────────────────────────────
+def _rows():
+    """The sheet, its column names, and its tasks as (row number, {column: text})."""
+    sheet = _tasks()
+    header, *rows = sheet.get_all_values()
+    if "Due Date" not in header:        # a sheet from before December 2026
+        header.append("Due Date")
+        if sheet.col_count < len(header):
+            sheet.add_cols(1)
+        sheet.update_cell(1, len(header), "Due Date")
+    tasks = [(n, dict(zip(header, row + [""]))) for n, row in enumerate(rows, start=2)]
+    return sheet, header, [(n, task) for n, task in tasks if task["Task"].strip()]
 
-# ── Writes (update Sheet + reload cache) ──────────────────────────────────────
-def add_task(task, owner, priority, priority_score, added_by):
-    sheet = get_sheet().worksheet("Tasks")
-    today = date.today().strftime("%m/%d/%Y")
-    next_id = get_next_id()
-    sheet.append_row([next_id, task, owner, priority, priority_score, added_by, today, "Pending"])
-    _load_cache()
-    return next_id
+def _read():
+    """Every task. One typed into the sheet without an ID, or with another
+    task's, gets the next free one: it's how a task is ticked off."""
+    sheet, header, rows = _rows()
+    last, taken = max((_int(task["ID"]) for _, task in rows), default=0), {0}
+    for n, task in rows:
+        if _int(task["ID"]) in taken:
+            last += 1
+            task["ID"] = last
+            sheet.update_cell(n, header.index("ID") + 1, last)
+        taken.add(_int(task["ID"]))
+    return [task for _, task in rows]
 
-def complete_tasks_by_id(ids):
-    sheet = get_sheet().worksheet("Tasks")
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    status_col = headers.index("Status") + 1
-    completed = []
-    for i, row in enumerate(records):
-        if int(row.get("ID", 0)) in ids:
-            sheet.update_cell(i + 2, status_col, "Done")
-            completed.append(row["Task"])
-    _load_cache()
-    return completed
+cache = SheetCache("Will Due", _read)
+get_tasks = cache.get
 
-def reopen_task_by_id(task_id):
-    sheet = get_sheet().worksheet("Tasks")
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    status_col = headers.index("Status") + 1
-    for i, row in enumerate(records):
-        if int(row.get("ID", 0)) == task_id:
-            sheet.update_cell(i + 2, status_col, "Pending")
-            _load_cache()
-            return row["Task"]
-    return None
+def due_date(task):
+    """When it's due, or None. A row from before the Due Date column only says
+    how soon it was wanted on the day it was added."""
+    added = parse_date(task["Date Added"]) or today()
+    old = {1: added, 2: added + timedelta(days=7), 3: added + timedelta(days=14),
+           4: added.replace(day=calendar.monthrange(added.year, added.month)[1])}
+    return parse_date(task["Due Date"]) or old.get(_int(task.get("Priority Score")))
 
-def delete_task_by_id(task_id):
-    sheet = get_sheet().worksheet("Tasks")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if int(row.get("ID", 0)) == task_id:
-            sheet.delete_rows(i + 2)
-            _load_cache()
-            return True
-    return False
+# ── Writes (then the sheet is read again) ─────────────────────────────────────
+def _due_cells(due):
+    """The date, and the two Priority columns that went before it: they say how
+    soon that was on the day it was set, and still sort the sheet."""
+    days = (due - today()).days if due else None
+    label, score = (("No rush", 5) if days is None else ("Today", 1) if days <= 0 else ("This week", 2) if days <= 7
+                    else ("Next few weeks", 3) if days <= 21 else ("Later", 4))
+    return {"Due Date": due.strftime("%m/%d/%Y") if due else "", "Priority": label, "Priority Score": score}
+
+def add(task, owner, due, added_by):
+    """due: a date, or None."""
+    # Numbered from the sheet itself: the cache doesn't know rows added by hand
+    sheet, header, rows = _rows()
+    cells = {"ID": max((_int(t["ID"]) for _, t in rows), default=0) + 1, "Task": task, "Owner": owner,
+             "Added By": added_by, "Date Added": today().strftime("%m/%d/%Y"), "Status": "Pending", **_due_cells(due)}
+    sheet.append_row([cells.get(column, "") for column in header])
+    cache.load()
+
+def _update(ids, cells):
+    """Change these cells of the tasks with these IDs. The names of those it found."""
+    sheet, header, rows = _rows()
+    found = [(n, task["Task"]) for n, task in rows if _int(task["ID"]) in ids]
+    for n, _ in found:
+        for column, value in cells.items():
+            if column in header:
+                sheet.update_cell(n, header.index(column) + 1, value)
+    cache.load()
+    return [name for _, name in found]
+
+def complete(ids):
+    return _update(ids, {"Status": "Done"})
+
+def reopen(ids):
+    return _update(ids, {"Status": "Pending"})
+
+def set_due(ids, due):
+    return _update(ids, _due_cells(due))
+
+def delete(ids):
+    """The names of the tasks it removed."""
+    sheet, _, rows = _rows()
+    found = [(n, task["Task"]) for n, task in rows if _int(task["ID"]) in ids]
+    for n, _ in reversed(found):        # from the bottom, so the rows above keep their number
+        sheet.delete_rows(n)
+    cache.load()
+    return [name for _, name in found]

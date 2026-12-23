@@ -4,12 +4,17 @@ Keeps track of recurring home maintenance, warranties and contractors, and
 warns you about weather and air quality that affect the house.
 
 > "When is the HVAC filter due?" · "I replaced the furnace filter today" ·
-> "Who's our plumber?" · "Add a warranty for the dishwasher, 2 years, bought
-> today" · "What's the weather looking like?"
+> "Who's our plumber?" · "When does the dishwasher warranty run out?"
 
-Weather alerts (US: National Weather Service; air quality: AirNow) run at
-7:00 and 19:00 and can suggest related tasks (e.g. check the filter when air
-quality is poor).
+Marking a task as done is the only change it makes: new tasks, warranties and
+contractors are typed into the sheet, and picked up within the hour.
+
+Weather alerts (US: National Weather Service; air quality: AirNow; earthquakes:
+USGS) run at 7:00 and 19:00 and can suggest related tasks (e.g. check the filter
+when air quality is poor). Each one is sent once, until it's over. Temperatures
+are checked 12 hours ahead: a night below 32°F is announced the evening before, a
+day above 90°F in the morning, once for the whole spell (it's over after a day
+within the limits; change them in `weather_triggers.py`).
 
 ## Use it on its own (Telegram bot)
 
@@ -21,8 +26,10 @@ quality is poor).
    | Task | System | Frequency Value | Frequency Unit | Last Completed | Reminder Notice (Days) | Next Due | Weather Triggers |
    |---|---|---|---|---|---|---|---|
 
-   (`Frequency Unit`: days / weeks / months / years. `Next Due` is calculated
-   when empty. `Weather Triggers` is optional.)
+   (`Frequency Unit`: days / weeks / months / years. `Next Due` is worked out
+   from the last two when it's empty or older than `Last Completed`.
+   `Weather Triggers` is optional: the alert types below that should mention
+   the task.)
 
    **`Warranties`**
    | Item | Category | Purchase Date | Warranty Years | Expiry Date | Model | Serial | Cost | Vendor | Notes |
@@ -35,15 +42,22 @@ quality is poor).
    **`Property_Profile`** — two columns, `Field` and `Value`; include a row
    `Zip Code` for weather alerts.
 
-   **`Weather_Preferences`** — `Field` / `Value` rows to switch alert types
-   on/off (optional).
+   **`Weather_Preferences`** (optional) — `Field` / `Value` rows to switch
+   alerts off: `heat_phase1` = `false` (phase 1 is a heads-up, phase 2 is
+   happening now), or `disabled_triggers` = `hail, winds` for whole types.
+   Types: `fire`, `high_aqi`, `winds`, `santa_ana`, `rain`, `heat`, `cold`,
+   `hail`, `earthquake`. One warning can be of two types (a Red Flag Warning is
+   both `fire` and `santa_ana`): it's one message with the tasks of both, and
+   the message says which rows switch it off.
 
 4. `cp .env.example .env` (add `AIRNOW_API_KEY` for air quality), then `python pi_run.py`.
 
 ## With Jarvis
 
-Port **5001**. Part of "what are my priorities" together with Will Due.
-Sensitivity tier: **household**.
+Port **5001**. Part of "what are my priorities" together with Will Due: it adds
+what is overdue or due by then (today, this month, or the next 7 days), straight
+from the sheet, without a Claude call (`list_tasks`). Sensitivity tier:
+**household**.
 
 **Ticking off from the morning brief** ("1 done"): Jarvis sends the exact task
 name (`complete_tasks`), and Andy marks it in the sheet directly — no Claude

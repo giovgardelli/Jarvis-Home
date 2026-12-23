@@ -7,6 +7,7 @@ import random
 import threading
 import traceback
 import subprocess
+from collections import deque
 import requests
 import pyaudio
 import numpy as np
@@ -17,7 +18,7 @@ from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from openwakeword.model import Model
 import pytz
-from jarvis_core.router import route as router_route
+from jarvis_core.router import route as router_route, warm_up as router_warm_up
 from jarvis_core.voice import expects_reply
 from jarvis_core.config import VOICE_ID_ENABLED, ACKS_ENABLED
 from voice_id import identify as voice_id_identify
@@ -26,8 +27,7 @@ if VOICE_ID_ENABLED:
     voice_id_warmup()  # loads the voice model (skipped entirely while voice ID is off)
 from concurrent.futures import ThreadPoolExecutor
 from jarvis_core.config import PLAYBACK_DEVICE, MIC_NAME, home_path, wakeword_model_path
-from jarvis_core import household
-PEOPLE_KEYTERMS = [f"{name}:5" for name in household.keyterms()]
+from jarvis_core import household, service
 _executor = ThreadPoolExecutor(max_workers=2)
 # Local speech-to-text shadow runs here, one at a time, after Jarvis has answered
 _shadow_executor = ThreadPoolExecutor(max_workers=1)
@@ -46,14 +46,15 @@ if MEMORY_VOICE_GUESS:
     threading.Thread(target=voice_id_warmup, daemon=True).start()
  
 # ── Config ────────────────────────────────────────────────────────────────────
-JARVIS_BRIEF_URL = "http://127.0.0.1:5006/get-brief-text"
+JARVIS_BRIEF_URL = f"{service.CENTRAL_URL}/get-brief-text"
 ELEVENLABS_API_KEY  = os.environ["ELEVENLABS_API_KEY"]
 ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "onwK4e9ZLuTAKqWW03F9")
 SPEAKER_ID       = household.DEFAULT_SPEAKER
 JARVIS_SECRET    = os.environ["JARVIS_SECRET"]
  
 BRIEF_AUDIO_PATH = home_path("brief_gio.mp3")
-BRIEF_TEXT_PATH  = home_path("brief_gio_text.txt")
+BRIEF_TEXT_PATH  = home_path("brief_gio_text.txt")      # as written, for "text me that"
+BRIEF_SPOKEN_PATH = home_path("brief_gio_spoken.txt")   # the short version that is played
 
 WAKEWORD_SAMPLES_DIR = home_path("wakeword_samples")
 WAKEWORD_LOG_THRESHOLD = 0.3
@@ -72,7 +73,6 @@ ERROR_AUDIO_PATH = os.path.join(VOICE_RESPONSES_DIR, "error.mp3")
 SAMPLE_RATE  = 16000
 CHANNELS     = 2
 CHUNK        = 1024
-RECORD_SECONDS = 4
 FORMAT       = pyaudio.paInt16
 PT           = pytz.timezone(TIMEZONE)
  
@@ -80,16 +80,17 @@ PT           = pytz.timezone(TIMEZONE)
 # Conversation history — last 6 exchanges (12 messages)
 conversation_history = []
 last_full_response = None
+last_full_for = None   # who it was for, when known: "text me that" goes to them
 _was_quiet = False  # LED quiet hours (10pm-7am): lights off, still listening
 MAX_HISTORY = 12
- 
-_audio_rolling_buffer = []
-_audio_buffer_lock = __import__("threading").Lock()
-BUFFER_MAX_CHUNKS = None
 
-_whisper_model = None
- 
- 
+# Answers to Jarvis's own questions ("Gio or Kenz?", "want to hear them?") are
+# heard without the wake word: this long, and this many times in a row
+FOLLOW_UP_SECONDS = 4
+OPEN_QUESTION_SECONDS = 8    # "What should I tell Kenz?" takes a whole sentence to answer
+MAX_FOLLOW_UPS = 4
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
  
 def today_str() -> str:
@@ -119,13 +120,14 @@ _elevenlabs_client = ElevenLabs(api_key=ELEVENLABS_API_KEY)
  
 def find_audio_device(name_fragment: str) -> int:
     p = pyaudio.PyAudio()
-    for i in range(p.get_device_count()):
-        d = p.get_device_info_by_index(i)
-        if name_fragment.lower() in d["name"].lower() and d["maxInputChannels"] > 0:
-            p.terminate()
-            print(f"Found audio device: {d['name']} at index {i}", flush=True)
-            return i
-    p.terminate()
+    try:
+        for i in range(p.get_device_count()):
+            d = p.get_device_info_by_index(i)
+            if name_fragment.lower() in d["name"].lower() and d["maxInputChannels"] > 0:
+                print(f"Found audio device: {d['name']} at index {i}", flush=True)
+                return i
+    finally:
+        p.terminate()
     raise RuntimeError(f"Audio device '{name_fragment}' not found")
 
 
@@ -149,16 +151,18 @@ def synthesize(text: str) -> bytes:
 _speaker_lock = threading.Lock()
 
 
-def _to_speaker(input_args, feed=None):
+def _to_speaker(input_args, feed=None, cut=None):
     """Decode audio with ffmpeg (resampled to the speaker's 48kHz stereo) and
     pipe it straight into aplay. `feed` is an iterable of MP3 chunks written
     to ffmpeg's stdin as they arrive; without it ffmpeg reads input_args.
+    `cut` is an Event that ends the sound early: an alarm has to stop at "Hey
+    Jarvis", or it drowns out what comes next.
     Music is turned down while it plays (timers and the brief included)."""
     with music_player.ducked(), _speaker_lock:
-        _to_speaker_locked(input_args, feed)
+        _to_speaker_locked(input_args, feed, cut)
 
 
-def _to_speaker_locked(input_args, feed):
+def _to_speaker_locked(input_args, feed, cut):
     ffmpeg = subprocess.Popen(
         ["ffmpeg", "-y", "-loglevel", "quiet", *input_args,
          "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1"],
@@ -178,17 +182,27 @@ def _to_speaker_locked(input_args, feed):
             finally:
                 ffmpeg.stdin.close()
     finally:
+        while cut is not None and aplay.poll() is None:
+            if cut.wait(0.05):
+                aplay.terminate()
+                break
         aplay.wait()
         ffmpeg.wait()
 
 
-def play_audio_bytes(audio_bytes: bytes):
+def play_audio_bytes(audio_bytes: bytes, cut=None):
     """Play MP3 bytes. Single decode, no temp file (it used to decode twice)."""
-    _to_speaker(["-f", "mp3", "-i", "pipe:0"], feed=[audio_bytes])
+    _to_speaker(["-f", "mp3", "-i", "pipe:0"], feed=[audio_bytes], cut=cut)
 
 
 def play_file(path: str):
     _to_speaker(["-i", path])
+
+
+def play_timer_tone(cut=None):
+    """Six beeps made on the Pi: an alarm's ring, and for a timer that can't be
+    announced (no internet, or ElevenLabs is down)."""
+    _to_speaker(["-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*880*t)*lt(mod(t,0.5),0.3)':d=3"], cut=cut)
 
 
 def speak(text: str):
@@ -247,10 +261,6 @@ def record_command(p, device, max_seconds=6) -> bytes:
     SILENCE_DURATION  = 0.8   # seconds of silence that end the command (was 1.0)
     MIN_SPEECH_DURATION = 0.5
 
-    stream = p.open(format=FORMAT, channels=CHANNELS, rate=SAMPLE_RATE,
-                    input=True, input_device_index=device,
-                    frames_per_buffer=CHUNK)
-
     frames = []
     silence_chunks = 0
     speech_chunks = 0
@@ -259,28 +269,28 @@ def record_command(p, device, max_seconds=6) -> bytes:
     max_chunks = int(SAMPLE_RATE / CHUNK * max_seconds)
     heard_speech = False
 
-    for _ in range(max_chunks):
-        data = stream.read(CHUNK)
-        frames.append(data)
-        audio_chunk = np.frombuffer(data, dtype=np.int16)
-        if CHANNELS == 2:
-            audio_chunk = audio_chunk[::2]
-        rms = np.sqrt(np.mean(audio_chunk.astype(np.float32) ** 2))
+    stream = _open_stream(p, device)
+    try:
+        for _ in range(max_chunks):
+            # A short hiccup (buffer overflow) loses a few milliseconds of
+            # sound; it must not fail the whole request
+            data = stream.read(CHUNK, exception_on_overflow=False)
+            frames.append(data)
+            rms = np.sqrt(np.mean(_to_mono(data).astype(np.float32) ** 2))
 
-        if rms > SILENCE_THRESHOLD:
-            speech_chunks += 1
-            silence_chunks = 0
-            if speech_chunks >= min_speech_chunks:
-                heard_speech = True
-        else:
-            if heard_speech:
-                silence_chunks += 1
-                if silence_chunks >= silence_limit:
-                    print(f"[VAD] Speech ended after {len(frames)*CHUNK/SAMPLE_RATE:.1f}s", flush=True)
-                    break
-
-    stream.stop_stream()
-    stream.close()
+            if rms > SILENCE_THRESHOLD:
+                speech_chunks += 1
+                silence_chunks = 0
+                if speech_chunks >= min_speech_chunks:
+                    heard_speech = True
+            else:
+                if heard_speech:
+                    silence_chunks += 1
+                    if silence_chunks >= silence_limit:
+                        print(f"[VAD] Speech ended after {len(frames)*CHUNK/SAMPLE_RATE:.1f}s", flush=True)
+                        break
+    finally:
+        stream.close()      # left open, the mic stays busy for the next listener
     return b"".join(frames)
 
 
@@ -316,40 +326,42 @@ def transcribe(audio_bytes: bytes) -> str:
         "model": "nova-3",
         "language": "en",
         "smart_format": True,
+        # Plain words only: nova-3 has no weights, "HVAC:5" would be taken
+        # literally (that notation belongs to the older models' "keywords")
         "keyterm": [
             # Music
-            "radio:4", "music:4", "louder:4", "quieter:4",
+            "radio", "music", "louder", "quieter",
             # Commands
-            "add:5", "remove:5", "delete:5", "mark:5", "complete:5",
-            "create:5", "cancel:5", "update:5", "check:5", "refresh:5",
+            "add", "remove", "delete", "mark", "complete",
+            "create", "cancel", "update", "check", "refresh",
             # Jarvis + agents
-            "Jarvis:5", "Andy:4", "Drew:4", "Shawn:4", "Will:4",
+            "Jarvis", "Andy", "Drew", "Shawn", "Will",
             # Will Due — tasks
-            "task:4", "tasks:4", "to-do:4", "todo:4", "priority:4",
-            "priorities:4", "overdue:4", "pending:4",
+            "task", "tasks", "to-do", "todo", "priority",
+            "priorities", "overdue", "pending",
             # Shawn Ping — shopping
-            "shopping:4", "groceries:4", "milk:3", "eggs:3", "bread:3",
-            "butter:3", "juice:3", "fruit:3", "vegetables:3", "chicken:3",
-            "pasta:3", "coffee:3", "wine:3", "cheese:3", "yogurt:3",
+            "shopping", "groceries", "milk", "eggs", "bread",
+            "butter", "juice", "fruit", "vegetables", "chicken",
+            "pasta", "coffee", "wine", "cheese", "yogurt",
             # Andy Mann — home maintenance
-            "maintenance:4", "HVAC:5", "filter:4", "plumber:4",
-            "contractor:4", "warranty:4", "appliance:4", "roof:4",
-            "gutters:4", "furnace:4", "heater:4", "electrical:4",
-            "inspection:4", "seasonal:3", "repair:3",
+            "maintenance", "HVAC", "filter", "plumber",
+            "contractor", "warranty", "appliance", "roof",
+            "gutters", "furnace", "heater", "electrical",
+            "inspection", "seasonal", "repair",
             # Drew Parture — flights
-            "flight:5", "flights:5", "Southwest:5", "departure:4",
-            "arrival:4", "boarding:4", "airport:4", "LAX:5", "SFO:5",
-            "JFK:4", "confirmation:4", "airline:4", "travel:4",
+            "flight", "flights", "Southwest", "departure",
+            "arrival", "boarding", "airport", "LAX", "SFO",
+            "JFK", "confirmation", "airline", "travel",
             # Miles Ahead — price tracking
-            "price:4", "fare:4", "savings:4", "miles:4",
+            "price", "fare", "savings", "miles", "rebooked",
             # Messaging / reminders
-            "text:4", "message:4", "remind:4",
+            "text", "message", "remind",
             # Time and appointments
-            "today:4", "tomorrow:4", "morning:4", "afternoon:4",
-            "evening:4", "appointment:4", "barber:5", "dentist:4", "meeting:4",
-            "brief:5", "summary:4",
-            # People in household.json (names + aliases)
-            *PEOPLE_KEYTERMS,
+            "today", "tomorrow", "morning", "afternoon",
+            "evening", "appointment", "barber", "dentist", "meeting",
+            "brief", "summary",
+            # People in household.json (names + extra keyterms)
+            *household.keyterms(),
         ]
     }
     response = deepgram.listen.rest.v("1").transcribe_file(payload, options)
@@ -386,7 +398,7 @@ def fetch_and_store_brief():
     try:
         resp = requests.post(
             JARVIS_BRIEF_URL,
-            json={"speaker": "gio"},
+            json={"speaker": SPEAKER_ID},
             headers={"X-Jarvis-Secret": JARVIS_SECRET},
             timeout=60
         )
@@ -402,9 +414,9 @@ def fetch_and_store_brief():
             print(f"Brief is dated {data.get('date')}, not today — will retry.", flush=True)
             return
  
-        # Save text for fallback
-        with open(BRIEF_TEXT_PATH, "w") as f:
-            f.write(brief_text)
+        for path, text in ((BRIEF_TEXT_PATH, brief_text), (BRIEF_SPOKEN_PATH, brief_audio_text)):
+            with open(path, "w") as f:
+                f.write(text)
  
         # Generate and save audio
         print("Generating brief audio...", flush=True)
@@ -429,22 +441,29 @@ def is_brief_request(text: str) -> bool:
     return any(trigger in t for trigger in BRIEF_TRIGGERS)
 
 def play_brief_if_available() -> bool:
-    """Play cached audio brief. Returns True if played."""
-    if not os.path.exists(BRIEF_AUDIO_PATH):
+    """Play today's audio brief. Returns True if played."""
+    if not brief_ready_today():
         return False
-    # Check if brief is from today
-    if os.path.exists(BRIEF_TEXT_PATH):
-        modified = datetime.fromtimestamp(
-            os.path.getmtime(BRIEF_AUDIO_PATH), PT
-        ).date()
-        if modified != datetime.now(PT).date():
-            return False
     try:
         play_file(BRIEF_AUDIO_PATH)
         return True
     except Exception as e:
         print(f"Brief playback error: {e}", flush=True)
-        return False 
+        return False
+
+
+def _remember_brief(transcript):
+    """The brief was the last answer: "tell me more" and "text me that" are
+    about its written version."""
+    global last_full_response, last_full_for
+    try:
+        with open(BRIEF_TEXT_PATH) as f:
+            last_full_response = f.read()
+        with open(BRIEF_SPOKEN_PATH) as f:
+            _remember(transcript, f.read())
+        last_full_for = SPEAKER_ID
+    except OSError as e:
+        print(f"[Brief] Text not found: {e}", flush=True)
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -534,25 +553,88 @@ def _handle_command(p, audio_device, t0):
             _shadow_executor.submit(_stt_shadow, *shadow["stt"])
 
 
-def _handle_command_inner(p, audio_device, t0, shadow):
-    global last_full_response
-
-    stt_wav, id_wav = prepare_audio(record_command(p, audio_device))
+def _hear(p, audio_device, **recording):
+    """Record one utterance, then transcribe it and identify the voice in
+    parallel. Returns (transcript, voice result, audio for voice ID, and what
+    the speech-to-text shadow comparison needs)."""
+    t0 = time.time()
+    stt_wav, id_wav = prepare_audio(record_command(p, audio_device, **recording))
     print(f"[TIMER] Record: {time.time()-t0:.2f}s", flush=True)
 
     t1 = time.time()
-    if local_stt.MODE == "on" and local_stt.available():
-        future_transcript = _executor.submit(_timed, _transcribe_local_first, stt_wav)
-    else:
-        future_transcript = _executor.submit(_timed, transcribe, stt_wav)
+    on_the_pi = local_stt.MODE == "on" and local_stt.available()
+    future_transcript = _executor.submit(_timed, _transcribe_local_first if on_the_pi else transcribe, stt_wav)
     future_voice = _executor.submit(identify_speaker_voice, id_wav)
-    transcript, transcribe_seconds = future_transcript.result()
+    transcript, seconds = future_transcript.result()
     voice_result = future_voice.result()
-    shadow["stt"] = (stt_wav, transcript, transcribe_seconds)
     print(f"[TIMER] Transcribe+VoiceID parallel: {time.time()-t1:.2f}s", flush=True)
-    print(f"[Deepgram] Transcript: {transcript}", flush=True)
     print(f"[VoiceID] {voice_result}", flush=True)
+    return transcript, voice_result, id_wav, (stt_wav, transcript, seconds)
 
+
+def _send_text(text, speaker):
+    """Send a reply to someone's Telegram, through the central service. Silent
+    when it worked (their phone buzzes); says so when it didn't."""
+    if not service.text_person(speaker, text):
+        speak("Sorry, I couldn't send that to Telegram.")
+
+
+def _answer(transcript, speaker, status, id_wav, voice_result):
+    """Route one request, then speak the reply or send it as a text. Returns
+    (spoken reply or "", who it's for: `speaker`, or who the router was told)."""
+    global last_full_response, last_full_for
+
+    # Start routing right away and play the ack while it runs (the ack used
+    # to finish before routing even began). The ack is off by default
+    # (JARVIS_ACKS); routing still starts here either way.
+    t2 = time.time()
+    future_result = _executor.submit(
+        router_route,
+        text=transcript,
+        speaker=speaker,
+        history=list(conversation_history),
+        last_full=last_full_response,
+        voice_mode=True,
+        voice_status=status,
+    )
+    play_ack()
+    result = future_result.result()
+    print(f"[TIMER] Router (overlapping ack): {time.time()-t2:.2f}s", flush=True)
+
+    # Blocked by its sensitivity tier: play the offline clip, remember nothing
+    if result.get("gate"):
+        _play_gate(result["gate"], result.get("response_text", ""))
+        return "", speaker
+
+    # Overheard speech, not meant for Jarvis: say nothing, remember nothing,
+    # and no follow-up window
+    if result.get("ignored"):
+        print(f"[Ignored] Not directed at Jarvis: {transcript!r}", flush=True)
+        return "", speaker
+
+    response_text = result.get("response_text", "")
+    print(f"[Jarvis response]: {response_text[:150]}", flush=True)
+    speaker = result.get("speaker") or speaker
+    text_to = speaker or last_full_for or SPEAKER_ID
+    last_full_response = result.get("full_response", response_text)
+    last_full_for = speaker
+    if not response_text:
+        return "", speaker
+
+    _remember(transcript, response_text)
+    if result.get("force_text"):
+        last_full_for = text_to
+        _send_text(response_text, text_to)
+    else:
+        t3 = time.time()
+        speak(response_text)
+        print(f"[TIMER] Speak (streamed TTS + playback): {time.time()-t3:.2f}s", flush=True)
+    _shadow_executor.submit(_record_for_memory, transcript, response_text, id_wav, voice_result)
+    return "" if result.get("force_text") else response_text, speaker
+
+
+def _handle_command_inner(p, audio_device, t0, shadow):
+    transcript, voice_result, id_wav, shadow["stt"] = _hear(p, audio_device)
     if not transcript:
         return
 
@@ -577,108 +659,37 @@ def _handle_command_inner(p, audio_device, t0, shadow):
     if is_brief_request(transcript):
         if status in ("confirmed", "no_profiles", "disabled"):
             if play_brief_if_available():
+                timer_manager.stop_ringing()      # whoever asks for their brief is up
+                _remember_brief(transcript)
                 return
         else:
             _play_gate("repeat" if status in ("uncertain", "error") else "unauthorized")
             return
 
-    # Start routing right away and play the ack while it runs (the ack used
-    # to finish before routing even began). The ack is off by default
-    # (JARVIS_ACKS); routing still starts here either way.
-    t2 = time.time()
-    future_result = _executor.submit(
-        router_route,
-        text=transcript,
-        speaker=identified_speaker,
-        history=list(conversation_history),
-        last_full=last_full_response,
-        voice_mode=True,
-        voice_status=status,
-    )
-    play_ack()
-    result = future_result.result()
-    print(f"[TIMER] Router (overlapping ack): {time.time()-t2:.2f}s", flush=True)
-
-    # Blocked by its sensitivity tier: play the offline clip, remember nothing
-    if result.get("gate"):
-        _play_gate(result["gate"], result.get("response_text", ""))
-        return
-
-    # Overheard speech, not meant for Jarvis: say nothing, remember nothing,
-    # and no follow-up window
-    if result.get("ignored"):
-        print(f"[Ignored] Not directed at Jarvis: {transcript!r}", flush=True)
-        return
-
-    response_text = result.get("response_text", "")
-    full_response = result.get("full_response", response_text)
-    print(f"[Jarvis response]: {response_text[:150]}", flush=True)
-    force_text = result.get("force_text", False)
-
-    if response_text:
-        _remember(transcript, response_text)
-    last_full_response = full_response
-
-    if response_text:
-        if force_text:
-            # Send as Telegram text via the central Jarvis service
-            requests.post(
-                "http://127.0.0.1:5006/send-text",
-                json={"text": response_text, "speaker": identified_speaker or SPEAKER_ID},
-                headers={"X-Jarvis-Secret": JARVIS_SECRET},
-                timeout=10
-            )
-        else:
-            t3 = time.time()
-            speak(response_text)
-            print(f"[TIMER] Speak (streamed TTS + playback): {time.time()-t3:.2f}s", flush=True)
-
+    reply, speaker = _answer(transcript, identified_speaker, status, id_wav, voice_result)
     print(f"[TIMER] Total: {time.time()-t0:.2f}s", flush=True)
-    if response_text:
-        _shadow_executor.submit(_record_for_memory, transcript, response_text, id_wav, voice_result)
 
     # Follow-up window only when Jarvis asked something it needs answered
     # (not after statements or "anything else?" — it would pick up the room)
-    if expects_reply(response_text):
-        print("[Follow-up] Response ended with a question, opening 4s window...", flush=True)
-        try:
-            stt_wav, id_wav = prepare_audio(record_command(p, audio_device, max_seconds=4))
-            future_voice = _executor.submit(identify_speaker_voice, id_wav)
-            followup_transcript = transcribe(stt_wav)
-            followup_voice = future_voice.result()
-            print(f"[Follow-up] Transcript: {followup_transcript} | VoiceID: {followup_voice}", flush=True)
-            # Same person must answer the follow-up. Short replies ("yes")
-            # score lower, so "uncertain" for the same speaker is accepted.
-            same_speaker = (
-                followup_voice["status"] in ("no_profiles", "disabled")
-                or (followup_voice["status"] in ("confirmed", "uncertain")
-                    and followup_voice.get("speaker") == identified_speaker)
-            )
-            if not same_speaker:
-                print("[Follow-up] Different or unrecognized voice — ignoring.", flush=True)
-            elif followup_transcript and len(followup_transcript.strip()) > 2:
-                followup_result = router_route(
-                    text=followup_transcript,
-                    speaker=identified_speaker,
-                    history=conversation_history,
-                    last_full=last_full_response,
-                    voice_mode=True,
-                    voice_status=status,
-                )
-                if followup_result.get("gate"):
-                    _play_gate(followup_result["gate"], followup_result.get("response_text", ""))
-                    return
-                if followup_result.get("ignored"):
-                    print(f"[Follow-up] Not directed at Jarvis: {followup_transcript!r}", flush=True)
-                    return
-                followup_response = followup_result.get("response_text", "")
-                if followup_response:
-                    _remember(followup_transcript, followup_response)
-                    speak(followup_response)
-                    _shadow_executor.submit(_record_for_memory, followup_transcript,
-                                            followup_response, id_wav, followup_voice)
-        except Exception as e:
-            print(f"[Follow-up] Error: {e}", flush=True)
+    for _ in range(MAX_FOLLOW_UPS):
+        if not expects_reply(reply):
+            return
+        seconds = OPEN_QUESTION_SECONDS if reply.startswith("What ") else FOLLOW_UP_SECONDS
+        print(f"[Follow-up] Response ended with a question, opening {seconds}s window...", flush=True)
+        transcript, voice_result, id_wav, _stt = _hear(p, audio_device, max_seconds=seconds)
+        # Same person must answer the follow-up. Short replies ("yes")
+        # score lower, so "uncertain" for the same speaker is accepted.
+        same_speaker = (
+            voice_result["status"] in ("no_profiles", "disabled")
+            or (voice_result["status"] in ("confirmed", "uncertain")
+                and voice_result.get("speaker") == identified_speaker)
+        )
+        if not same_speaker:
+            print("[Follow-up] Different or unrecognized voice — ignoring.", flush=True)
+            return
+        if len((transcript or "").strip()) <= 2:
+            return
+        reply, speaker = _answer(transcript, speaker, status, id_wav, voice_result)
 
 
 def _guess_speaker(id_wav):
@@ -728,6 +739,7 @@ def _play_gate(gate, text=""):
 def _apologize():
     """Tell the user something failed. Prefers a pre-recorded clip, since the
     failure may be ElevenLabs itself."""
+    led.error()
     try:
         if os.path.exists(ERROR_AUDIO_PATH):
             play_file(ERROR_AUDIO_PATH)
@@ -738,23 +750,30 @@ def _apologize():
 
 
 def _reopen_audio(p, oww_model, old_stream=None):
-    """Recover the mic after an audio error (e.g. USB hiccup): close the old
-    stream, find the device again (its index can change) and reopen. Retries
-    until it works rather than letting the service die."""
-    if old_stream is not None:
+    """Recover the mic after an audio error (USB hiccup, unplugged): shut audio
+    down completely, find the device again (its index can change) and reopen.
+    PortAudio lists the devices once, when it starts, so it only sees a
+    re-plugged microphone after a full restart. Retries until it works rather
+    than letting the service die. Returns (PyAudio, stream, device)."""
+    for close in (old_stream.close if old_stream is not None else None, p.terminate):
         try:
-            old_stream.close()
+            if close:
+                close()
         except Exception:
             pass
     while True:
+        p = None
         try:
             device = find_audio_device(MIC_NAME)
+            p = pyaudio.PyAudio()
             stream = _open_stream(p, device)
             if hasattr(oww_model, "reset"):
                 oww_model.reset()
             print("[Audio] Microphone reopened.", flush=True)
-            return stream, device
+            return p, stream, device
         except Exception as e:
+            if p is not None:
+                p.terminate()
             print(f"[Audio] Reopen failed ({e}) — retrying in 5s", flush=True)
             time.sleep(5)
 
@@ -770,9 +789,11 @@ def main():
         return
     timer_manager.init(
         play_fn=play_audio_bytes,
-        synthesize_fn=synthesize
+        synthesize_fn=synthesize,
+        fallback_fn=play_timer_tone,
     )
     music_player.init()
+    threading.Thread(target=router_warm_up, daemon=True).start()
 
     if local_stt.MODE in ("shadow", "on"):
         # load the local speech model in the background so timings stay fair
@@ -788,8 +809,8 @@ def main():
 
     p = pyaudio.PyAudio()
     stream = _open_stream(p, audio_device)
-    global BUFFER_MAX_CHUNKS
-    BUFFER_MAX_CHUNKS = int(SAMPLE_RATE / CHUNK * WAKEWORD_BUFFER_SECONDS)
+    # The last few seconds heard, saved when something sounds like the wake word
+    recent_audio = deque(maxlen=int(SAMPLE_RATE / CHUNK * WAKEWORD_BUFFER_SECONDS))
 
     print("Jarvis is listening... say 'Hey Jarvis'", flush=True)
     led.listening()
@@ -804,7 +825,7 @@ def main():
                 audio_mono = _to_mono(stream.read(CHUNK, exception_on_overflow=False))
             except OSError as e:
                 print(f"[Audio] Read error: {e}", flush=True)
-                stream, audio_device = _reopen_audio(p, oww_model, stream)
+                p, stream, audio_device = _reopen_audio(p, oww_model, stream)
                 settling = settle_chunks
                 continue
 
@@ -818,11 +839,7 @@ def main():
                 else:
                     led.listening()
 
-            with _audio_buffer_lock:
-                _audio_rolling_buffer.append(audio_mono.copy())
-                if BUFFER_MAX_CHUNKS and len(_audio_rolling_buffer) > BUFFER_MAX_CHUNKS:
-                    _audio_rolling_buffer.pop(0)
-
+            recent_audio.append(audio_mono.copy())
             prediction = oww_model.predict(audio_mono)
             score = list(prediction.values())[0]
             just_reset = settling > 0
@@ -833,8 +850,7 @@ def main():
             if score > WAKEWORD_LOG_THRESHOLD:
                 print(f"[WW] {score:.2f}", flush=True)
                 if ww_peak is None or score > ww_peak[0]:
-                    with _audio_buffer_lock:
-                        ww_peak = (score, list(_audio_rolling_buffer))
+                    ww_peak = (score, list(recent_audio))
             elif ww_peak is not None:
                 _save_wakeword_sample(*ww_peak)
                 ww_peak = None
@@ -844,9 +860,7 @@ def main():
                 print(f"[WW] {score:.2f} ignored — wake word model still settling after a reset", flush=True)
             elif score > WAKEWORD_THRESHOLD:
                 print(f"Wake word detected ({score:.2f})", flush=True)
-                if ww_peak is not None:
-                    _save_wakeword_sample(*ww_peak)
-                    ww_peak = None
+                timer_manager.hush()
                 led.wake_word()
                 try:
                     stream.stop_stream()
@@ -856,21 +870,29 @@ def main():
 
                 # One failed request (network blip, API error) must not take
                 # Jarvis down: apologize and go back to listening.
-                # Music stays turned down until the whole exchange is over.
+                # Music stays turned down, and an alarm silent, until the
+                # whole exchange is over.
                 music_player.duck()
                 try:
                     _handle_command(p, audio_device, time.time())
                 except Exception as e:
                     print(f"[Error] Command failed: {e}", flush=True)
                     print(traceback.format_exc(), flush=True)
+                    timer_manager.stop_ringing()    # without internet nobody could tell it to
                     _apologize()
                 finally:
                     music_player.unduck()
+                    timer_manager.unhush()
+                # Saved only now: writing it before recording would clip the
+                # first words of the request
+                if ww_peak is not None:
+                    _save_wakeword_sample(*ww_peak)
+                    ww_peak = None
                 try:
                     stream = _resume_listening(p, audio_device, oww_model)
                 except Exception as e:
                     print(f"[Audio] Resume failed: {e}", flush=True)
-                    stream, audio_device = _reopen_audio(p, oww_model)
+                    p, stream, audio_device = _reopen_audio(p, oww_model)
                     led.listening()
                 settling = settle_chunks
     except KeyboardInterrupt:

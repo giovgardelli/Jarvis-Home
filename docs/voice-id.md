@@ -59,7 +59,7 @@ cd ~/jarvis-home
 ~/jarvis-env/bin/python enroll.py --speaker kenz
 
 # 2. Enable it
-echo "VOICE_ID_ENABLED=true" >> ~/.jarvis_env
+echo "export VOICE_ID_ENABLED=true" >> ~/.jarvis_env
 systemctl --user restart jarvis
 
 # 3. Check the scores (repeat as each person, and as a guest)
@@ -72,7 +72,7 @@ Speaker ids (`gio`, `kenz`) must match the ids in `household.json`.
 
 Run `enroll.py --test` several times per person, from where you usually
 stand, plus a few times with someone outside the household. Then set, in
-`~/.jarvis_env`:
+`~/.jarvis_env` (each line starting with `export`):
 
 - `VOICE_ID_CONFIRMED` — just below the scores you see for the right person
 - `VOICE_ID_UNCERTAIN` — a bit lower, but above what guests score

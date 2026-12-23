@@ -66,13 +66,18 @@ class RouterOnHaiku55(unittest.TestCase):
         out = self.r.route("hello there jarvis", "gio", channel="telegram", voice_mode=False)
         self.assertEqual(out["response_text"], "Sorry, I didn't manage to process that. Please try again.")
 
+    def test_a_shortening_that_comes_back_empty_leaves_the_answer(self):
+        self.r.client = types.SimpleNamespace(messages=types.SimpleNamespace(create=lambda **k: reply("")))
+        answer = "a long answer " * 20
+        self.assertEqual(self.r._truncate_for_voice(answer, "gio"), answer)
+
 
 class AgentsOnHaiku55(unittest.TestCase):
     def test_shopping_agent_reads_past_thinking_and_refusals(self):
         install_stubs()
         os.environ.setdefault("ANTHROPIC_API_KEY", "test")
         sheets = types.ModuleType("sheets")
-        for name in ("get_shopping_list", "add_item", "remove_items", "remove_item_by_name", "get_similar_items"):
+        for name in ("get_shopping_list", "add_items", "remove_items", "get_similar_items"):
             setattr(sheets, name, lambda *a, **k: [])
         with isolated_modules({"sheets": sheets}, path=os.path.join(AGENTS, "shawn_ping")):
             agent = load_file(os.path.join(AGENTS, "shawn_ping", "agent.py"), "shawn_agent_llm_test")

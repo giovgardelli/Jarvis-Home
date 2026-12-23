@@ -29,6 +29,7 @@ from datetime import datetime
 
 import pytz
 
+from jarvis_core import memory
 from jarvis_core.config import TIMEZONE, home_path
 
 MODE = os.environ.get("LOCAL_STT", "off").strip().lower()
@@ -47,7 +48,11 @@ def _load():
         if _backend is None and _unavailable is None:
             try:
                 import moonshine_onnx
-                _backend = lambda path: moonshine_onnx.transcribe(path, MODEL)
+                # Given a name, transcribe() loads the whole model again on every
+                # call. Load it once and hand it over instead.
+                loader = getattr(moonshine_onnx, "MoonshineOnnxModel", None)
+                model = loader(model_name=MODEL) if loader else MODEL
+                _backend = lambda path: moonshine_onnx.transcribe(path, model)
                 print(f"[LocalSTT] Moonshine ready ({MODEL})", flush=True)
             except Exception as e:
                 _unavailable = f"{type(e).__name__}: {e}"
@@ -100,6 +105,9 @@ def warmup():
 
 def log_shadow(deepgram_text, local_text, deepgram_seconds, local_seconds,
                deepgram_decision, local_decision, error=""):
+    """Keep both transcripts for the report, unless one holds a password or a code."""
+    if memory.is_secret(deepgram_text) or memory.is_secret(local_text):
+        return
     try:
         new = not os.path.exists(SHADOW_PATH)
         with open(SHADOW_PATH, "a", newline="") as f:

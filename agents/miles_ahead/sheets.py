@@ -1,118 +1,96 @@
 import os
+import re
+from datetime import datetime
+
 import gspread
-from google.oauth2.credentials import Credentials
-from datetime import date, datetime
 
-TOKEN_URI = "https://oauth2.googleapis.com/token"
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive"
-]
+from jarvis_core.config import today
 
-_spreadsheet = None
 _flights_ws = None
 
-def get_sheet():
-    """Open the spreadsheet once per process and reuse it. Re-opening on every
-    call fired a Sheets metadata read each time and tripped Google's per-minute
-    read quota (429) now that all agents share one account."""
-    global _spreadsheet
-    if _spreadsheet is None:
-        from jarvis_core.google_auth import get_credentials
-        creds = get_credentials()
-        client = gspread.authorize(creds)
-        _spreadsheet = client.open_by_key(os.getenv("GOOGLE_SHEET_ID"))
-    return _spreadsheet
 
 def _flights():
-    """Cached 'Flights' worksheet handle (opened once)."""
+    """The 'Flights' tab, opened once per process and reused. Re-opening on
+    every call fired a Sheets metadata read each time and tripped Google's
+    per-minute read quota (429) now that all agents share one account."""
     global _flights_ws
     if _flights_ws is None:
-        _flights_ws = get_sheet().worksheet("Flights")
+        from jarvis_core.google_auth import get_credentials
+        client = gspread.authorize(get_credentials())
+        _flights_ws = client.open_by_key(os.getenv("GOOGLE_SHEET_ID")).worksheet("Flights")
     return _flights_ws
+
+
+def _date(text):
+    """2025-05-20, or 5/20/2025 as Google Sheets writes a date typed by hand."""
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(str(text).strip(), fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def flight_date(flight):
+    return _date(flight.get("Date", ""))
+
+
+def route(flight):
+    """(origin, destination) airport codes; "" for what the Route column doesn't say."""
+    codes = re.findall(r"\b[A-Z]{3}\b", str(flight.get("Route", "")).upper())
+    return (codes[0], codes[-1]) if len(codes) > 1 else ("", "")
+
+
+def _is(row, flight_number, date_str):
+    return str(row.get("Flight", "")).strip() == flight_number and _date(row.get("Date", "")) == _date(date_str)
+
 
 def get_flights():
     return _flights().get_all_records()
 
-def get_flight(flight_number, date_str):
-    flights = get_flights()
-    for f in flights:
-        if str(f.get("Flight", "")) == flight_number and str(f.get("Date", "")) == date_str:
-            return f
-    return None
+
+def find_flight(flights, flight_number, date_str):
+    return next((f for f in flights if _is(f, flight_number, date_str)), None)
+
 
 def add_flight(flight_number, date_str, route, departure, confirmation, paid_price):
+    """Add a row. Without a price it's left unchecked until you fill one in."""
+    row = {
+        "Flight": flight_number, "Date": date_str, "Route": route, "Departure": departure,
+        "Confirmation": confirmation, "Paid Price": paid_price or "",
+        "Last Checked": today().strftime("%m/%d/%Y") if paid_price else "", "Status": "Pending",
+    }
     sheet = _flights()
-    today = date.today().strftime("%m/%d/%Y")
-    sheet.append_row([
-        flight_number, date_str, route, departure,
-        confirmation, paid_price, today, "Pending"
-    ])
+    sheet.append_row([row.get(column, "") for column in sheet.row_values(1)])
 
-def update_flight_field(flight_number, date_str, field, value):
+
+def update_flight(flight_number, date_str, fields):
+    """Set some columns ({"Status": "Paused"}) of one flight. True if it was found."""
     sheet = _flights()
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    for i, row in enumerate(records):
-        if str(row.get("Flight")) == flight_number and str(row.get("Date")) == date_str:
-            col = headers.index(field) + 1
-            sheet.update_cell(i + 2, col, value)
+    header, *rows = sheet.get_all_values()
+    for i, values in enumerate(rows, start=2):
+        if _is(dict(zip(header, values)), flight_number, date_str):
+            for column, value in fields.items():
+                if column in header:
+                    sheet.update_cell(i, header.index(column) + 1, value)
+                else:
+                    print(f"[Sheets] The Flights tab has no '{column}' column, so it wasn't saved.", flush=True)
             return True
     return False
 
-def set_flight_status(flight_number, date_str, status):
-    return update_flight_field(flight_number, date_str, "Status", status)
 
-def get_active_flights():
-    """Get flights that should be scanned — Pending only, not Paused or Done."""
-    flights = get_flights()
-    today = date.today()
-    active = []
-    for f in flights:
-        status = f.get("Status", "Pending")
-        if status in ["Paused", "Done"]:
-            continue
-        # Skip flights that have already departed
-        flight_date = f.get("Date", "")
-        try:
-            fd = datetime.strptime(flight_date, "%Y-%m-%d").date()
-            if fd < today:
-                continue
-        except:
-            pass
-        active.append(f)
-    return active
+def set_flight_status(flight_number, date_str, status):
+    return update_flight(flight_number, date_str, {"Status": status})
+
+
+def is_current(flight):
+    """Still to come: not Done (cancelled) and not departed on an earlier day."""
+    return flight.get("Status") != "Done" and (flight_date(flight) or today()) >= today()
+
 
 def should_check_today(flight):
-    """Determine if a flight should be checked today based on smart scheduling."""
-    today = date.today()
-    flight_date_str = flight.get("Date", "")
-    last_checked_str = flight.get("Last Checked", "")
-
-    try:
-        flight_date = datetime.strptime(flight_date_str, "%Y-%m-%d").date()
-    except:
+    """Every 3 days, and every day from the day before departure."""
+    departs, last_checked = flight_date(flight), _date(flight.get("Last Checked", ""))
+    if not departs or not last_checked or (departs - today()).days <= 1:
         return True
-
-    days_until = (flight_date - today).days
-
-    # Always check if within 24 hours of departure
-    if days_until <= 1:
-        return True
-
-    # Check every 3 days otherwise
-    if not last_checked_str:
-        return True
-
-    try:
-        for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
-            try:
-                last_checked = datetime.strptime(last_checked_str.strip(), fmt).date()
-                days_since = (today - last_checked).days
-                return days_since >= 3
-            except:
-                continue
-    except:
-        return True
-
-    return True
+    return (today() - last_checked).days >= 3

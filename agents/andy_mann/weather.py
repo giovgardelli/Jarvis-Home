@@ -1,14 +1,18 @@
 import os
-import json
+import pytz
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from jarvis_core.config import TIMEZONE
+from jarvis_core.service import redact
+
+FORECAST_HOURS = 12     # as long as it is until the next weather check
 
 # ─── Location ────────────────────────────────────────────────────────────────
 
 def get_lat_lon_from_zip(zip_code):
     """Convert zip code to lat/lon using Census Bureau API."""
     try:
-        url = f"https://geocoding.geo.census.gov/geocoder/locations/address"
+        url = "https://geocoding.geo.census.gov/geocoder/locations/address"
         params = {
             "street": "",
             "zip": zip_code,
@@ -19,13 +23,13 @@ def get_lat_lon_from_zip(zip_code):
         data = resp.json()
         coords = data["result"]["addressMatches"][0]["coordinates"]
         return coords["y"], coords["x"]  # lat, lon
-    except:
+    except Exception:
         return None, None
 
 def get_coords_from_zip(zip_code):
     """Fallback: use nominatim if census fails."""
     try:
-        url = f"https://nominatim.openstreetmap.org/search"
+        url = "https://nominatim.openstreetmap.org/search"
         params = {
             "postalcode": zip_code,
             "country": "US",
@@ -37,7 +41,7 @@ def get_coords_from_zip(zip_code):
         if data:
             return float(data[0]["lat"]), float(data[0]["lon"])
         return None, None
-    except:
+    except Exception:
         return None, None
 
 def get_location(zip_code):
@@ -50,9 +54,9 @@ def get_location(zip_code):
 # ─── NWS Alerts ──────────────────────────────────────────────────────────────
 
 def get_nws_alerts(lat, lon):
-    """Get active NWS weather alerts for a location."""
+    """Get active NWS weather alerts for a location; None if they can't be read."""
     try:
-        url = f"https://api.weather.gov/alerts/active"
+        url = "https://api.weather.gov/alerts/active"
         params = {"point": f"{lat},{lon}"}
         headers = {"User-Agent": "AndyMannHomeAgent/1.0 (contact@example.com)"}
         resp = requests.get(url, params=params, headers=headers, timeout=10)
@@ -71,10 +75,11 @@ def get_nws_alerts(lat, lon):
         return alerts
     except Exception as e:
         print(f"NWS error: {e}")
-        return []
+        return None
 
 def get_nws_forecast(lat, lon):
-    """Get current temperature and conditions from NWS."""
+    """The temperature in the hours until the next check, from NWS:
+    [(29, "5 AM"), ...] in °F, the current hour first. Empty when unknown."""
     try:
         # First get the grid point
         points_url = f"https://api.weather.gov/points/{lat},{lon}"
@@ -86,16 +91,13 @@ def get_nws_forecast(lat, lon):
         # Get hourly forecast
         resp2 = requests.get(forecast_url, headers=headers, timeout=10)
         forecast = resp2.json()
-        current = forecast["properties"]["periods"][0]
-        return {
-            "temperature": current.get("temperature"),
-            "unit": current.get("temperatureUnit"),
-            "wind_speed": current.get("windSpeed"),
-            "short_forecast": current.get("shortForecast")
-        }
+        now = datetime.now(timezone.utc)
+        hours = [(datetime.fromisoformat(p["startTime"]), p["temperature"]) for p in forecast["properties"]["periods"]]
+        return [(degrees, start.strftime("%-I %p")) for start, degrees in hours
+                if now - timedelta(hours=1) < start < now + timedelta(hours=FORECAST_HOURS)]
     except Exception as e:
         print(f"NWS forecast error: {e}")
-        return None
+        return []
 
 # ─── AirNow ───────────────────────────────────────────────────────────────────
 
@@ -124,7 +126,7 @@ def get_air_quality(zip_code):
             "pollutant": max_aqi.get("ParameterName", "")
         }
     except Exception as e:
-        print(f"AirNow error: {e}")
+        print(f"AirNow error: {redact(e)}")
         return None
 
 # ─── USGS Earthquake ──────────────────────────────────────────────────────────
@@ -132,7 +134,6 @@ def get_air_quality(zip_code):
 def get_recent_earthquakes(lat, lon, min_magnitude=4.0, radius_km=100):
     """Get earthquakes near a location in the last 24 hours."""
     try:
-        from datetime import timezone
         now = datetime.now(timezone.utc)
         start = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
         url = "https://earthquake.usgs.gov/fdsnws/event/1/query"
@@ -151,10 +152,11 @@ def get_recent_earthquakes(lat, lon, min_magnitude=4.0, radius_km=100):
         for feature in data.get("features", []):
             props = feature["properties"]
             quakes.append({
+                "id": feature.get("id"),
                 "magnitude": props.get("mag"),
                 "place": props.get("place"),
                 "time": datetime.fromtimestamp(
-                    props.get("time", 0) / 1000
+                    props.get("time", 0) / 1000, pytz.timezone(TIMEZONE)
                 ).strftime("%I:%M %p")
             })
         return quakes
@@ -181,6 +183,6 @@ def get_weather_conditions(zip_code):
     conditions["air_quality"] = get_air_quality(zip_code)
     conditions["earthquakes"] = get_recent_earthquakes(lat, lon)
 
-    print(f"Weather check complete: {len(conditions['alerts'])} alerts, "
+    print(f"Weather check complete: {len(conditions['alerts'] or [])} alerts, "
           f"AQI: {conditions['air_quality']}")
     return conditions

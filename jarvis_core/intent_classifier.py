@@ -107,7 +107,9 @@ def training_examples(log_path, registry_agents, allowed_labels, keyword_label):
 
 
 class AutoRetraining:
-    """Holds the current model; retrains when the log file changes."""
+    """Holds the current model. When the log file has changed it retrains in
+    the background: that can take seconds on a Pi, and someone is waiting for
+    the request that noticed. Until then the model at hand answers."""
 
     def __init__(self, log_path, build_examples):
         """log_path: a path, or a function returning one (so it can change)."""
@@ -116,6 +118,7 @@ class AutoRetraining:
         self._model = None
         self._trained_mtime = None
         self._trained_at = 0.0
+        self._retraining = False
         self._lock = threading.Lock()
 
     def _mtime(self):
@@ -127,13 +130,21 @@ class AutoRetraining:
 
     def model(self):
         with self._lock:
-            stale = (self._model is None or
-                     (self._mtime() != self._trained_mtime and time.time() - self._trained_at > RETRAIN_EVERY))
-            if stale:
-                self._trained_mtime = self._mtime()
-                self._trained_at = time.time()
-                self._model = IntentClassifier(self.build_examples())
+            if self._model is None:            # first use (router.warm_up at start-up)
+                self._train()
+            elif (not self._retraining and self._mtime() != self._trained_mtime
+                  and time.time() - self._trained_at > RETRAIN_EVERY):
+                self._retraining = True
+                threading.Thread(target=self._train, daemon=True).start()
             return self._model
+
+    def _train(self):
+        mtime, self._trained_at = self._mtime(), time.time()
+        try:
+            self._model = IntentClassifier(self.build_examples())
+            self._trained_mtime = mtime
+        finally:
+            self._retraining = False
 
     def predict(self, text):
         return self.model().predict(text)

@@ -1,54 +1,56 @@
 # ~/.jarvis_env — settings shared by the voice loop and every agent.
 # Copy to ~/.jarvis_env, fill in, and keep it out of git (chmod 600 ~/.jarvis_env).
+# Keep the "export" on every line: a service that loads this file with plain
+# `source` only passes on exported settings, so without it a line does nothing.
 # Each agent ALSO reads its own agents/<name>/.env (see .env.example there).
 
 # ── Required by most pieces ──────────────────────────────────────────────────
-ANTHROPIC_API_KEY=            # console.anthropic.com — routing + agent replies (Claude Haiku)
-JARVIS_SECRET=                # any long random string; agents only accept requests carrying it
-                              #   python3 -c "import secrets; print(secrets.token_hex(32))"
+export ANTHROPIC_API_KEY=            # console.anthropic.com — routing + agent replies (Claude Haiku)
+export JARVIS_SECRET=                # any long random string; agents only accept requests carrying it
+                                     #   python3 -c "import secrets; print(secrets.token_hex(32))"
 
 # Google (Sheets + Calendar) — one OAuth client for all agents; see docs/setup.md
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
-GOOGLE_REFRESH_TOKEN=
+export GOOGLE_CLIENT_ID=
+export GOOGLE_CLIENT_SECRET=
+export GOOGLE_REFRESH_TOKEN=
 
 # ── Voice assistant (jarvis-pi.py) ───────────────────────────────────────────
-DEEPGRAM_API_KEY=             # speech-to-text
-ELEVENLABS_API_KEY=           # text-to-speech
-ELEVENLABS_VOICE_ID=          # optional; defaults to a built-in voice
-GEMINI_API_KEY=               # web-search answers (also used by the model check)
-# GEMINI_MODEL=gemini-3.5-flash-lite
+export DEEPGRAM_API_KEY=             # speech-to-text
+export ELEVENLABS_API_KEY=           # text-to-speech
+# export ELEVENLABS_VOICE_ID=        # optional; defaults to a built-in voice
+export GEMINI_API_KEY=               # web-search answers (also used by the model check)
+# export GEMINI_MODEL=gemini-3.5-flash-lite
 
 # ── Optional settings (defaults shown) ───────────────────────────────────────
-# JARVIS_TIMEZONE=America/Los_Angeles
-# JARVIS_HOME=~                    # where runtime files live
-# JARVIS_SPEAKER=                  # default person (else household.json default_speaker)
-# JARVIS_MIC_NAME=EMEET            # part of your microphone's device name
-# JARVIS_AUDIO_OUT=hw:2,0          # speaker device for aplay (see `aplay -l`)
-# JARVIS_PLAYBACK=jarvis           # set by deploy/setup_music.sh: the speaker shared with radio/AirPlay
-# JARVIS_AIRPLAY_FLAG=/dev/shm/jarvis-airplay   # exists while AirPlay plays (docs/music.md)
-# JARVIS_WAKEWORD_MODEL=           # path to a custom openWakeWord model
+# export JARVIS_TIMEZONE=America/Los_Angeles
+# export JARVIS_HOME=~                    # where runtime files live
+# export JARVIS_SPEAKER=                  # default person (else household.json default_speaker)
+# export JARVIS_MIC_NAME=EMEET            # part of your microphone's device name
+# export JARVIS_AUDIO_OUT=hw:2,0          # speaker device for aplay (see `aplay -l`)
+# export JARVIS_PLAYBACK=jarvis           # set by deploy/setup_music.sh: the speaker shared with radio/AirPlay
+# export JARVIS_AIRPLAY_FLAG=/dev/shm/jarvis-airplay   # exists while AirPlay plays (docs/music.md)
+# export JARVIS_WAKEWORD_MODEL=           # path to a custom openWakeWord model
 
 # Claude model for every call — see docs/hardware-and-costs.md ("Models")
-# CLAUDE_MODEL=claude-haiku-5-5
+# export CLAUDE_MODEL=claude-haiku-5-5
 
 # Local experiments — see docs/going-local.md
-# ROUTER_CLASSIFIER=shadow         # shadow / on / off
-# ROUTER_CLASSIFIER_MIN_CONFIDENCE=0.9
-# LOCAL_STT=off                    # off / shadow / on (needs Moonshine installed)
-# LOCAL_STT_MODEL=moonshine/base
+# export ROUTER_CLASSIFIER=shadow         # shadow / on / off
+# export ROUTER_CLASSIFIER_MIN_CONFIDENCE=0.9
+# export LOCAL_STT=off                    # off / shadow / on (needs Moonshine installed)
+# export LOCAL_STT_MODEL=moonshine/base
 
 # Household memory — see docs/household-memory.md
-# MEMORY=on                        # on / off
-# MEMORY_VOICE_GUESS=on            # background voice guess to file facts under a person
+# export MEMORY=on                        # on / off
+# export MEMORY_VOICE_GUESS=on            # background voice guess to file facts under a person
 
 # "On it" clip while a request is routed (~/acks/) — off by default
-# JARVIS_ACKS=off
+# export JARVIS_ACKS=off
 
 # Seconds after Jarvis speaks before a wake word is trusted (0 = off)
-# JARVIS_WAKE_SETTLE=2.1
+# export JARVIS_WAKE_SETTLE=2.1
 
 # Voice ID (who is speaking) — off by default; see docs/voice-id.md
-# VOICE_ID_ENABLED=false
-# VOICE_ID_CONFIRMED=0.78
-# VOICE_ID_UNCERTAIN=0.73
+# export VOICE_ID_ENABLED=false
+# export VOICE_ID_CONFIRMED=0.78
+# export VOICE_ID_UNCERTAIN=0.73

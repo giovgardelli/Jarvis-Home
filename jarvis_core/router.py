@@ -4,8 +4,10 @@ jarvis_core/router.py — the one routing brain for Jarvis.
 Used by both the voice loop (jarvis-pi.py, channel="voice") and the central
 Telegram service (agents/jarvis, channel="telegram"). Order of checks:
 
-  1. "text me that" / "hear more"  — replay the last full answer
+  1. "text Kenz I'm late"          — a message to someone in the household
+     "text me that" / "hear more"  — send, or carry on with, the last answer
      "1 is done"                   — tick off a task numbered in today's brief
+     "remember that…" / "forget…"  — household memory (memory.py)
   2. timers and alarms             — voice only (Telegram can't ring)
      music (radio, volume, stop)   — voice only, keyword rules (music_player.py)
   3. multi-agent questions         — ask Will Due + Andy Mann in parallel, merge
@@ -18,25 +20,28 @@ Telegram service (agents/jarvis, channel="telegram"). Order of checks:
 
 An agent that asks something ("Upstairs or downstairs?") returns status
 "question" and the words that answer it; a short reply with one of them goes
-straight back to that agent.
+straight back to that agent. Jarvis's own questions ("What should I tell
+Kenz?") are kept in _pending_own.
 """
+import csv
 import os
-from jarvis_core.config import TIMEZONE
 import re
 import json
 import time
 import requests
 import anthropic
 from datetime import datetime, timedelta
+from functools import lru_cache
 import pytz
 from concurrent.futures import ThreadPoolExecutor
 
-from jarvis_core import household, llm, memory, state
-from jarvis_core.config import home_path
+from jarvis_core import household, llm, memory, service, state, task_list
+from jarvis_core.config import TIMEZONE, home_path
 from jarvis_core.intent_classifier import AutoRetraining, training_examples
+from jarvis_core.questions import is_question
 from jarvis_core.registry import AGENTS as REGISTRY_AGENTS
 from jarvis_core.registry import access, agent as registry_agent, agent_ids, needs_speaker, routing_lines
-from jarvis_core.voice import NO_COURTESY_QUESTION, split_voice as _split_voice
+from jarvis_core.voice import NO_COURTESY_QUESTION
 
 JARVIS_SECRET  = os.environ["JARVIS_SECRET"]
 ANTHROPIC_KEY  = os.environ["ANTHROPIC_API_KEY"]
@@ -125,7 +130,13 @@ OWNER_QUESTION = household.names_question()       # "Is that for Gio or Kenz?"
 OWNER_ANSWER_MAX_WORDS = 5     # longer replies are new requests, not answers
 OWNER_ANSWER_TIMEOUT = 120     # seconds a pending question stays open
 
-_pending_owner = {}            # channel -> {"text": original request, "expires": time}
+_pending_owner = {}            # chat -> {"text": original request, "expires": time}
+
+
+def _chat_key(channel, chat_id=0):
+    """One conversation: the speaker, or one person's Telegram chat. A question
+    asked in one chat must not be answered by someone writing in another."""
+    return f"{channel}:{chat_id}" if chat_id else channel
 
 
 def _speaker_from_text(text):
@@ -144,21 +155,21 @@ def _mentions_shared(text):
     return _contains(text, SHARED_WORDS)
 
 
-def _ask_owner(text, channel):
-    _pending_owner[channel] = {"text": text, "expires": time.time() + OWNER_ANSWER_TIMEOUT}
-    print(f"[Router] Owner unknown for to-do request — asking", flush=True)
+def _ask_owner(text, chat):
+    _pending_owner[chat] = {"text": text, "expires": time.time() + OWNER_ANSWER_TIMEOUT}
+    print("[Router] Owner unknown for to-do request — asking", flush=True)
     return {"response_text": OWNER_QUESTION, "full_response": None, "force_text": False}
 
 
-def _owner_answer(text, channel):
+def _owner_answer(text, chat):
     """If this is the reply to "Gio or Kenz?", return (original request, speaker)."""
-    pending = _pending_owner.pop(channel, None)
+    pending = _pending_owner.pop(chat, None)
     if not pending or pending["expires"] < time.time():
         return None
     if len(_normalize(text).split()) > OWNER_ANSWER_MAX_WORDS:
         return None
     name = _speaker_from_text(text)
-    if name:
+    if name and not _message_request(text):      # "text Kenz I'm late" isn't the answer "Kenz"
         return pending["text"], name
     if _mentions_shared(text):
         return pending["text"] + f" (shared, for {household.everyone()})", DEFAULT_SPEAKER
@@ -167,26 +178,63 @@ def _owner_answer(text, channel):
 
 # ── An agent's question ───────────────────────────────────────────────────────
 # "Upstairs or downstairs?" (Ray Mote): the agent returns status "question"
-# and the words that answer it. A short reply containing one goes straight
-# back to that agent; anything else is a new request.
+# and the words that answer it ("<number>" for any number). A short reply
+# containing one goes straight back to that agent; anything else is a new request.
 
-_pending_agent = {}            # channel -> {"agent", "answers", "expires"}
+_pending_agent = {}            # chat -> {"agent", "answers", "expires"}
 
 
-def _remember_question(result, agent_id, channel):
+def _remember_question(result, agent_id, chat):
     if result.get("status") == "question" and result.get("answers"):
-        _pending_agent[channel] = {"agent": agent_id, "answers": result["answers"],
-                                   "expires": time.time() + OWNER_ANSWER_TIMEOUT}
+        _pending_agent[chat] = {"agent": agent_id, "answers": result["answers"],
+                                "expires": time.time() + OWNER_ANSWER_TIMEOUT}
 
 
-def _agent_answer(text, channel):
+def _agent_answer(text, chat):
     """The agent this reply answers, or None."""
-    pending = _pending_agent.pop(channel, None)
+    pending = _pending_agent.pop(chat, None)
     if not pending or pending["expires"] < time.time():
         return None
-    if len(_normalize(text).split()) > OWNER_ANSWER_MAX_WORDS or not _contains(text, pending["answers"]):
+    answers = pending["answers"]
+    if len(_normalize(text).split()) > OWNER_ANSWER_MAX_WORDS or not (
+            _contains(text, answers) or "<number>" in answers and re.search(r"\d", text)):
         return None
     return pending["agent"]
+
+
+# ── Jarvis's own questions ────────────────────────────────────────────────────
+# "What should I tell Kenz?", "Are you sure?": what is said next is the answer.
+
+_pending_own = {}              # chat -> what it was about, e.g. {"message_to": "Kenz"}, and "expires"
+NEVER_MIND_RE = re.compile(r"(?:no|nope|nah|nothing|never ?mind|cancel|stop|don't|forget (?:about )?it)"
+                           r"(?: (?:no|nothing|never ?mind|forget (?:about )?it|it|that|thanks|thank you|jarvis))*")
+# "Are you sure?" about erasing the memory. Only a clear yes does it; "okay", "hm,
+# wait" and "yeah, no" keep it, and so does anything else, which is a new request
+_YES = (r"(?:yes|yeah|yep|yup|sure|i'm sure|i am(?: sure)?|absolutely|definitely|of course|go ahead|do (?:it|that)|please do"
+        r"|(?:erase|delete|wipe|clear|forget) (?:it all|all of it|everything)"
+        r"|(?:erase|delete|wipe|clear) (?:it|your (?:whole |entire )?memory))")
+ERASE_YES_RE = re.compile(rf"(?:(?:ok|okay|please|jarvis|well) )*{_YES}(?: (?:{_YES}|please|now|i do|thanks|thank you|jarvis))*")
+ERASE_NO_RE = re.compile(r"(?:(?:yes|yeah|no|nope|nah|never ?mind|cancel|stop|don't|do|not|sure|really|now|yet|wait"
+                         r"|hold on|hang on|ok|okay|h+m+|maybe|actually|forget|about|keep|it|that|them|all|everything"
+                         r"|please|thanks|thank you|jarvis)(?: |$))+")
+
+
+def _say(text):
+    return {"response_text": text, "full_response": text, "force_text": False}
+
+
+def _ask(question, chat, **about):
+    """By voice the microphone opens for the answer right away, so whatever is
+    said later is about something else. In a chat the question stays in sight."""
+    seconds = 30 if chat == "voice" else 10 * 60
+    _pending_own[chat] = {**about, "expires": time.time() + seconds}
+    return {**_say(question), "full_response": None}
+
+
+def _own_question(chat):
+    """What this chat was just asked, once; {} when nothing."""
+    asked = _pending_own.pop(chat, None)
+    return asked if asked and asked["expires"] > time.time() else {}
 
 
 def _structured(schema):
@@ -229,14 +277,144 @@ TIMER_SCHEMA = {
     "additionalProperties": False,
 }
 
+# ── A message to someone in the household ─────────────────────────────────────
+# "Text Kenz I'm late", "let Gio know dinner's ready", "ask Kenz if she's home".
+# Only when the request starts that way: "did you tell Kenz?" is something else.
+
+NAMES = "|".join(re.escape(name) for names in SPEAKER_NAMES.values() for name in names)
+# What may come before it. After anything else ("did you…", "don't…", "should I…",
+# "remind me to…") nothing is sent to anyone
+ASKING = (r"(?:(?:hey|hi|ok|okay|yes|yeah|great|perfect|good|thanks|thank you|jarvis|please|and|also|then|now|just"
+          r"|go ahead and|(?P<polite>(?:can|could|would|will) you)|i(?:'d like| want| need) you to)\b[,.! ]*)*")
+MESSAGE_RE = re.compile(
+    rf"{ASKING}(?P<verb>text|message|tell|ask|let|(?:send|write|shoot)(?: an?(?: quick)? (?:text|message|note) to)?) "
+    rf"(?P<who>{NAMES}|my (?:wife|husband|partner|girlfriend|boyfriend|spouse))\b(?!')"
+    r"(?P<know> know\b)?(?: an?(?: quick)? (?:text|message|note)\b)?[,:]?\s*"
+    r"(?:(?:saying that|saying|that)[,:]? (?=\S))?"
+    r"(?P<words>.*)", re.I | re.S)
+# These words can go out as they are. The rest Claude turns into what the other
+# person should read: "ask Kenz if she's home" → "Are you home?"
+READY_RE = re.compile(r"(?!.*\b(?:he|she|they|him|her|them|his|hers|their|theirs)\b)"
+                      r"(?:(?:i|im|we|it|there|you)\b|(?:dinner|lunch|food)(?:'s| is)\b)", re.I | re.S)
+MESSAGE_SCHEMA = {
+    "type": "object",
+    "properties": {"message": _nullable("string"), "later": {"type": "boolean"}},
+    "required": ["message", "later"],
+    "additionalProperties": False,
+}
+
+
+def _message_request(text):
+    """(who, words) for "text Kenz I'm late", else None. who as it was said;
+    words is "" when the message itself is missing."""
+    m = MESSAGE_RE.fullmatch(text.replace("\u2019", "'").strip())
+    if not m or (m["verb"].lower() == "let") != bool(m["know"]):
+        return None
+    if _send_to(text)[0] or _bare(m["words"]) in ("that", "it", "this"):      # the last answer, or a list
+        return None
+    words = m["words"].strip() if _bare(m["words"]) else ""
+    # "Can you tell Kenz dinner's ready?": the question is for Jarvis
+    return m["who"], words.rstrip("?") if m["polite"] else words
+
+
+def _wording(who, words, request):
+    """(the message as the other person should read it, whether it's for
+    later). No message when it isn't one ("tell Kenz a joke")."""
+    as_said = re.sub(r"^to ", "", words)
+    as_said = as_said[0].upper() + as_said[1:]
+    if READY_RE.match(words):
+        return as_said, False
+    try:
+        resp = client.messages.create(
+            model=ROUTER_MODEL,
+            max_tokens=500,
+            messages=[{"role": "user", "content": (
+                f"Someone asked a home assistant to pass a message on to {who}. They said: \"{request}\"\n\n"
+                f"Write the message as {who} should read it: the sender's own words, spoken to {who}. "
+                f"\"tell {who} I miss her\" → \"I miss you\", \"ask {who} if she's home\" → \"Are you home?\", "
+                f"\"tell {who} to call me\" → \"Call me\". Add nothing and leave nothing out.\n"
+                "message is null when they didn't say what to write: only a topic "
+                f"(\"text {who} about dinner\"), or something to look up or make up first "
+                f"(\"tell {who} a joke\", \"send {who} my flight times\").\n"
+                "later is true only when they want it sent at another time than right now "
+                f"(\"let {who} know when I land\", \"text {who} at 5 that I'm leaving\")."
+            )}],
+            extra_body=llm.fast(_structured(MESSAGE_SCHEMA)),
+        )
+        answer = json.loads(llm.text(resp))
+        return (answer["message"] or "").strip(), answer["later"]
+    except Exception as e:
+        print(f"[Router] Sending the words as they were said: {e}", flush=True)
+        return as_said, False
+
+
+def _text_for(asker, member, text):
+    """Text someone in the household for whoever is asking. By voice that isn't
+    known, and isn't guessed. True once Telegram has it."""
+    sender = household.display_name(asker) if asker else "home"
+    gap = "\n" if "\n" in text else " "
+    return service.text_person(member, f"💬 *Message from {sender}:*{gap}{text}")
+
+
+def _pass_on(who, words, request, asker, chat):
+    """Send a message on, and say what was sent. None when it isn't one."""
+    member = _speaker_from_text(who)
+    if not member:              # "my wife": the other one, when it's known who is asking
+        others = [m for m in household.member_ids() if m != asker]
+        member = others[0] if asker and len(others) == 1 else None
+    if not member:
+        return _say("Say the name, and I'll send it.")
+    name = household.display_name(member)
+    if not words:
+        return _ask(f"What should I tell {name}?", chat, message_to=name)
+    message, later = _wording(name, words, request)
+    if later:
+        return _say(f"I can only text {name} right away, not later, so I haven't sent anything.")
+    if not message:
+        return None
+    if _text_for(asker, member, message):
+        return _say(f"Sent to {name}: {message}")
+    return _say(f"Sorry, I couldn't send that to {name}.")
+
+
 # ── Trigger lists ─────────────────────────────────────────────────────────────
 
+# An overview ("what's due?", "catch me up") asks the to-do list and home
+# maintenance together. These phrases mean one on their own…
 MULTI_AGENT_TRIGGERS = [
     "priorities", "priority", "to do", "todo", "to-do",
-    "what's on my list", "what do i have", "what should i",
-    "this week", "today", "what's due", "whats due",
+    "what's on my list", "what do i have", "what do we have",
+    "what's due", "whats due", "what is due", "anything due", "due today", "due this week",
+    "what should i focus", "what should i work on", "what should i tackle",
+    "what should i prioritize", "what should i do first", "what should i do next",
     "catch me up", "overview", "summary", "rundown"
 ]
+# …and these only with "today" or "this week". The day alone is no reason to
+# read out the to-do list: "what's the weather today", "who won today".
+OVERVIEW_DAYS = ["today", "this week"]
+OVERVIEW_WITH_DAY = [
+    "do i have", "do we have", "have i got", "have we got", "should i do", "should we do",
+    "get done", "needs doing", "my plate", "our plate", "agenda", "my schedule", "our schedule",
+    "the plan", "my plan", "my plans", "our plan", "our plans"
+]
+# "what's on today", "anything going on this week", "what does my day look like"
+OVERVIEW_DAY_RE = re.compile(
+    r"\bwhat(?:'?s| is) (?:on|up|planned|happening|going on|scheduled|coming up)(?: for)? (?:today|this week)$"
+    r"|^(?:(?:hey )?jarvis,? |so |and |is there )*anything (?:else )?"
+    r"(?:on |up |planned |happening |going on |scheduled |coming up )?(?:for )?(?:today|this week)$"
+    r"|\b(?:how|what)(?:'?s| is| does) (?:my day|our day|my week|our week|today|this week) look(?:ing)?\b")
+# Questions that name another subject are never an overview
+NOT_OVERVIEW = [
+    "flight", "flights", "delay", "delays", "delayed", "fare", "fares",
+    "shopping", "grocery", "groceries", "to buy",
+    "weather", "rain", "raining", "forecast", "news", "headlines", "score", "game", "games",
+    "tv", "movie", "movies", "breakfast", "lunch", "dinner", "to eat", "wear"
+]
+# "things to do in Portland", "a summary of that book"
+NOT_OVERVIEW_RE = re.compile(
+    r"\bto do (?:in|near|around|at|with|about|when|if)\b"
+    r"|\b(?:summary|overview|rundown) (?:of|on|about) "
+    r"(?!(?:my|our|today|this week|the day|the week|the house|what|everything|all)\b)")
 
 # Phrases that mean "hear more" anywhere in the utterance
 HEAR_MORE_TRIGGERS = [
@@ -252,12 +430,36 @@ TEXT_ME_TRIGGERS = [
     "text me", "send it", "text it", "message me", "send that",
     "send as text", "write it out", "send me the list", "send it to me"
 ]
-
-TIME_QUERY_TRIGGERS = [
-    "what time is it", "what's the time", "whats the time",
-    "current time", "tell me the time"
+# "text me the shopping list" says what to send, so it's a new request rather
+# than "text me that" (the last answer)
+TEXT_ME_SUBJECTS = [
+    "shopping list", "grocery list", "to do list", "to-do list", "todo list", "task list",
+    "my tasks", "my to do", "my to-dos", "my todos", "my priorities", "maintenance list",
+    "my flight", "my flights", "my next flight"
 ]
- 
+TEXT_ME_RE = re.compile(r"\b(?:text|send|message) me (.+)$")
+# For someone else, "send it to Kenz" or "text Kenz the shopping list": the last
+# answer, or the list everyone shares
+_WHAT = r"that|it|this|(?:the |our )?(?:shopping|grocery) list"
+SEND_TO_RE = re.compile(rf"{ASKING}(?:text|send|message|forward) (?:(?P<who>{NAMES}) (?P<what>{_WHAT})"
+                        rf"|(?P<what2>{_WHAT}) to (?P<who2>{NAMES})(?: and me)?)"
+                        r"(?: (?:please|too|as well|now|instead|thanks|thank you|jarvis))*")
+# Nothing to send now, not even to whoever asks (and "did you send it?")
+NOT_SENDING_RE = re.compile(r"(?:(?:no|ok|okay|hey|jarvis|please|actually) )*(?:don't|do not|never|remind me|add|should|i'll)\b")
+
+# A bare yes answers whatever Jarvis just offered. The offer is often only in
+# the spoken version of a reply ("…want to hear them?"), not in the full one.
+YES_RE = re.compile(r"(?:yes|yeah|yep|yup|sure|ok|okay|please|please do|go ahead|of course|absolutely)"
+                    r"(?: (?:please|sure|thanks|thank you|jarvis|do|go ahead|i do|i would))*")
+MORE_OFFERS = ["want to hear", "hear more", "few more", "more items"]
+TEXT_OFFERS = ["text it to you", "want me to text", "send it to you"]
+
+# The time here and nothing else: "what time is it in Tokyo" and "what's the
+# time of my flight" are other questions
+TIME_QUERY_RE = re.compile(
+    r"\b(?:what time is it|what(?:'?s| is) the (?:current )?time|current time|tell me the time)"
+    r"(?:[, ]+(?:right now|now|please|again|here|today|exactly|currently|jarvis|thanks|thank you))*[.?!, ]*$")
+
 TIMER_SET_TRIGGERS = [
     "set a timer", "timer for", "start a timer", "start timer",
     "set timer", "countdown for", "remind me in"
@@ -281,6 +483,16 @@ HOUSE_ALARMS = [
     "alarm batteries"
 ]
  
+# "Change my alarm to 7:30", "make the timer 10 minutes": about the one there is
+TIMER_CHANGE_WORDS = ["change", "move", "instead", "switch", "push", "reschedule",
+                      "make it", "make my", "make the", "make that"]
+# While an alarm rings these stop it, said on their own: "stop the music" and
+# "turn off the heat" are requests like any other
+ALARM_STOP = (r"stop|off|quiet|silence|enough|cancel|dismiss|shut up|okay|ok|alright|all right|thanks|thank you|"
+              r"got it|good morning|(?:i'm|im|i am|we're|we are) (?:up|awake)")
+ALARM_STOP_RE = re.compile(rf"(?:(?:{ALARM_STOP}|hey|jarvis|please|now|yes|yeah|turn|shut|switch|be|it|that's|that|"
+                           r"this|the|my|alarm|ringing)\b[ ,.!]*)+")
+
 TIMER_LIST_TRIGGERS = [
     "what timers", "active timers", "list timers",
     "do i have any timers", "timers running"
@@ -364,9 +576,13 @@ TASK_READ_TRIGGERS = [
 FLIGHT_TRIGGERS = [
     "my flight", "my next flight", "any flights", "do i have a flight",
     "when is my flight", "flight to", "flight on", "flights this week",
-    "flights today", "departure", "land", "lands", "landing", "landed",
-    "southwest", "confirmation number"
+    "flights today", "flights do i have", "flights do we have", "departure",
+    "land", "lands", "landing", "landed", "southwest", "confirmation number"
 ]
+# Prices are Miles Ahead's job, not Drew's: "check my Southwest prices", "I
+# rebooked my flight to Denver at $120"
+FARE_WORDS = ["price", "prices", "pricing", "fare", "fares", "cheap", "cheaper", "cheapest", "deal", "deals",
+              "rebook", "rebooked", "pay", "paid", "cost"]
 MAINTENANCE_TRIGGERS = [
     "hvac", "filter", "plumber", "contractor", "warranty",
     "appliance", "roof", "gutter", "furnace", "water heater",
@@ -374,13 +590,6 @@ MAINTENANCE_TRIGGERS = [
     "maintenance list", "home repair", "fix the", "repair the",
     "when did i last", "when was the last time", "property"
 ]
-MESSAGING_TRIGGERS = [
-    "text kenz", "text gio", "message kenz", "message gio",
-    "tell kenz", "tell gio", "send kenz", "send gio",
-    "text my wife", "text my husband", "message my wife",
-    "message my husband", "tell my wife", "tell my husband"
-]
-
 # Thermostat (Ray Mote): a climate word with something to do or somewhere
 # inside — "set the heat to 70", "what's the temperature upstairs" — while
 # "temperature in Paris" stays a web search and "service the HVAC" or "when is
@@ -457,7 +666,7 @@ def _is_web_search(text: str) -> bool:
         return False
     if _contains(t, MAINTENANCE_TRIGGERS):
         return False
-    if _contains(t, MESSAGING_TRIGGERS) or _contains(t, BRIEF_TRIGGERS):
+    if _contains(t, BRIEF_TRIGGERS):
         return False
     if _is_climate(t):
         return False
@@ -469,42 +678,82 @@ def _normalize(text):
     # Lowercase and unify curly apostrophes so "what’s" matches "what's"
     return text.lower().replace("\u2019", "'").strip()
 
+@lru_cache(maxsize=256)
+def _pattern(triggers):
+    """One compiled pattern for a whole phrase list. Each request is checked
+    against hundreds of phrases; one search per phrase was slow on a Pi."""
+    return re.compile(r"\b(?:" + "|".join(re.escape(t.strip()) for t in triggers) + r")\b")
+
 def _contains(text, triggers):
     """Whole-word/phrase match: "land" matches "when do I land" but not
     "island"; "add" does not match "address"."""
-    t = _normalize(text)
-    return any(re.search(r"\b" + re.escape(tr.strip()) + r"\b", t) for tr in triggers)
+    return bool(triggers) and _pattern(tuple(triggers)).search(_normalize(text)) is not None
+
+def _bare(text):
+    """The words only: "Yes, please." → "yes please"."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w' ]+", " ", _normalize(text))).strip()
 
 def _is_multi_agent(text):
+    """An overview of what's due, for the to-do list and home maintenance together."""
     # Never trigger multi-agent for write operations
     write_words = ["add", "create", "remove", "delete", "mark", "complete", "update", "set", "cancel", "reschedule"]
     if _contains(text, write_words) or _is_climate(text):
         return False
-    return _contains(text, MULTI_AGENT_TRIGGERS)
-
-def _is_hear_more(text, last_full=None):
-    t = _normalize(text).rstrip(".!?")
-    # Bare yes/ok only counts if last response offered more
-    if t in ["yes", "yeah", "yep", "sure", "ok", "okay"]:
-        if last_full and any(phrase in last_full.lower() for phrase in ["want to hear", "hear more", "few more", "more items"]):
-            return True
+    t = _bare(text)
+    if _contains(t, NOT_OVERVIEW) or NOT_OVERVIEW_RE.search(t):
         return False
+    return (_contains(text, MULTI_AGENT_TRIGGERS)
+            or (_contains(t, OVERVIEW_DAYS) and _contains(t, OVERVIEW_WITH_DAY))
+            or OVERVIEW_DAY_RE.search(t) is not None)
+
+def _offered(offers, *replies):
+    return any(o in (r or "").lower() for r in replies for o in offers)
+
+def _is_hear_more(text, last_full=None, last_said=None):
+    """last_said: Jarvis's last reply as it was spoken or sent."""
+    t = _bare(text)
+    if YES_RE.fullmatch(t):      # only if the last reply offered more
+        return _offered(MORE_OFFERS, last_full, last_said)
     if t in HEAR_MORE_EXACT:
         return True
+    # "tell me more about black holes" is a new question
+    if re.search(r"\bmore (?:about|on) (?!(?:that|it|this|them|those|these)\b)", t):
+        return False
     return _contains(t, HEAR_MORE_TRIGGERS)
 
-def _is_text_me(text, last_full=None):
-    t = _normalize(text).rstrip(".!?")
-    # "yes/sure" counts as text_me if last response offered to text
-    if t in ["yes", "yeah", "yep", "sure", "ok", "okay", "yes please", "please"]:
-        if last_full and any(phrase in last_full.lower() for phrase in ["text it to you", "want me to text", "send it to you"]):
-            return True
+def _text_me_subject(text):
+    """"the shopping list" for "text me the shopping list", else None."""
+    m = TEXT_ME_RE.search(_bare(text))
+    return m.group(1) if m and _contains(m.group(1), TEXT_ME_SUBJECTS) and not _not_sending(text) else None
+
+def _send_to(text):
+    """('kenz', "it") for "send it to Kenz" or "text Kenz the shopping list" →
+    ('kenz', "the shopping list"); (None, None) for anything else."""
+    m = SEND_TO_RE.fullmatch(_bare(text))
+    return (_speaker_from_text(m["who"] or m["who2"]), m["what"] or m["what2"]) if m else (None, None)
+
+def _not_sending(text):
+    return is_question(text) or NOT_SENDING_RE.match(_bare(text)) is not None
+
+def _is_text_me(text, last_full=None, last_said=None):
+    t = _bare(text)
+    if YES_RE.fullmatch(t):      # only if the last reply offered to text
+        return _offered(TEXT_OFFERS, last_full, last_said)
+    to, what = _send_to(text)
+    if to:
+        return not what.endswith("list")
+    if _speaker_from_text(text) and not re.search(r"\bme\b", t):      # "maybe send it to Kenz tomorrow"
         return False
-    return _contains(text, TEXT_ME_TRIGGERS)
+    return _contains(text, TEXT_ME_TRIGGERS) and _text_me_subject(text) is None and not _not_sending(text)
 
 def _is_time_query(text):
-    return _contains(text, TIME_QUERY_TRIGGERS)
- 
+    return TIME_QUERY_RE.search(_normalize(text)) is not None
+
+
+def _asks_only_the_time(text):
+    """"What time is it?" and not also "…and set a timer for 5 minutes"."""
+    return _is_time_query(text) and not (_is_timer_set(text) or _is_alarm_set(text) or _contains(text, TIMER_NOUNS))
+
 def _is_timer_set(text):
     return _contains(text, TIMER_SET_TRIGGERS)
  
@@ -519,6 +768,12 @@ def _is_timer_cancel(text):
     return (_contains(text, TIMER_CANCEL_VERBS) and _contains(text, TIMER_NOUNS)
             and not _is_house_alarm(text))
  
+def _stops_alarm(text):
+    """Would this stop an alarm, if one is ringing?"""
+    t = _normalize(text).strip()
+    return ALARM_STOP_RE.fullmatch(t) is not None and re.search(rf"\b(?:{ALARM_STOP})\b", t) is not None
+
+
 def _is_timer_list(text):
     return _contains(text, TIMER_LIST_TRIGGERS)
 
@@ -543,6 +798,8 @@ def _mentions_timer(text):
 def _is_timer_status(text):
     """A question about timers already running, answered without Claude."""
     t = _normalize(text)
+    if _mentions_timer(t) and is_question(t):    # "did you set a timer for 10 minutes?"
+        return True
     if _is_timer_set(t) or _is_alarm_set(t) or _is_timer_cancel(t) or re.search(r"\d", t):
         return False
     if _mentions_timer(t):
@@ -552,6 +809,15 @@ def _is_timer_status(text):
 def _music_intent(text):
     """(action, query) for a music command, else None. Actions: play, resume,
     stop, up, down, now. query is what to play ("" = the last station)."""
+    intent = _music_command(text)
+    if intent and intent[0] in ("stop", "resume", "up", "down") and is_question(_bare(text)):
+        # "Did you stop the music?" is answered with what's playing; one about
+        # the volume is for Claude
+        return ("now", "") if intent[0] in ("stop", "resume") else None
+    return intent
+
+
+def _music_command(text):
     t = re.sub(r"[.!?,]+$", "", _normalize(text)).strip()
     t = re.sub(r"^(?:(?:hey )?jarvis,? |please )+", "", t)
     if SET_TO_NUMBER.search(t) and _is_climate(t):   # "turn it down to 68" is the thermostat
@@ -648,36 +914,6 @@ def _agent_not_found(result):
 # which list each came from (state.get_brief_items), so "mark 2 and 3 done" or
 # just "1" is ticked off on the right list. Only today's brief counts.
 
-BRIEF_DONE_RE = re.compile(
-    r"(?:mark |tick off |check off |cross off |i (?:did|finished|completed|have done) |"
-    r"finished |completed |done:? )?"
-    r"((?:number |no\.? )?\d{1,2}(?:(?:\s*,\s*|\s+)(?:and\s+|&\s*)?(?:number |no\.? )?\d{1,2})*)"
-    r"(?: (?:is|are|as|was|were|has been|have been))?(?: (?:done|complete|completed|finished|off))?")
-
-
-# By voice, a number on its own is what an overheard conversation sounds like
-# ("…and then three"), so the words must also say it's done
-BRIEF_DONE_WORDS = ["done", "complete", "completed", "finished", "tick off", "check off", "cross off"]
-
-
-def _says_done(text):
-    return _contains(text, BRIEF_DONE_WORDS)
-
-
-NUMBER_WORDS = {w: str(n) for n, w in enumerate(
-    ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"], start=1)}
-
-
-def _brief_numbers(text):
-    """[1, 3] for "mark 1 and 3 done" (or a bare "1 3"), else None.
-    Spoken numbers count too: "one is done"."""
-    t = re.sub(r"[.!?]+$", "", _normalize(text).replace("#", "")).strip()
-    t = re.sub(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", lambda m: NUMBER_WORDS[m.group(1)], t)
-    t = re.sub(r"^(?:(?:hey )?jarvis,? |please |ok,? |okay,? )+", "", t)
-    t = re.sub(r",? (?:please|thanks|thank you)$", "", t)
-    m = BRIEF_DONE_RE.fullmatch(t)
-    return sorted({int(n) for n in re.findall(r"\d+", m.group(1))}) if m else None
-
 
 def _todays_brief(speaker):
     brief = state.get_brief_items(speaker)
@@ -698,8 +934,8 @@ def _complete_from_brief(numbers, items, speaker, chat_id):
         names = [i["task"] for i in group]
         message = (f"Mark {names[0]} as done" if len(names) == 1
                    else "Mark these as done: " + "; ".join(names))
-        # complete_tasks: the exact names, so an agent that supports it (Andy
-        # Mann) marks them without a model call; others read the message
+        # complete_tasks: the exact names, which the agents mark without a
+        # model call (one of your own that doesn't can read the message)
         result = dispatch(agent_id, message, {"original_message": message, "complete_tasks": names},
                           speaker, voice_mode=False, chat_id=chat_id)
         if result.get("status") == "completed":
@@ -748,7 +984,7 @@ def dispatch(agent_id, intent, params, speaker, voice_mode=True, chat_id=0):
         resp.raise_for_status()
         data = resp.json()
         return {
-            "response_text": data.get("response_text") or "Done.",
+            "response_text": data.get("response_text") or data.get("voice_text") or "Done.",
             # spoken version written by the agent in the same call (voice mode)
             "voice_text": data.get("voice_text"),
             "status": data.get("status", "unknown"),
@@ -778,27 +1014,34 @@ def _voice_result(result, speaker):
     voice = result.get("voice_text")
     if voice:
         return {"response_text": voice, "full_response": full, "force_text": False}
-    tr = _truncate_for_voice(full, speaker)
-    return {"response_text": tr["truncated"], "full_response": full, "force_text": False}
+    return {"response_text": _truncate_for_voice(full, speaker), "full_response": full, "force_text": False}
 
 
 def _render(result, speaker, voice_mode):
     if voice_mode:
         return _voice_result(result, speaker)
-    return {"response_text": result["response_text"], "full_response": result["response_text"], "force_text": False}
+    return {"response_text": result["response_text"], "full_response": result["response_text"], "force_text": False,
+            "failed": result.get("status") == "error"}
 
 
-def _truncate_for_voice(text, speaker):
+def _truncate_for_voice(text, speaker, already_said=()):
+    """A short spoken version of a written answer. already_said: what Jarvis
+    has read out of it so far ("hear more" goes on from there)."""
     address = _address(speaker)
     word_count = len(text.split())
 
     # Only skip truncation for very short non-flight responses
-    if word_count <= 40 and "WN" not in text and "LAX" not in text and "SFO" not in text:
-        return {"truncated": text, "has_more": False}
+    if (not already_said and word_count <= 40
+            and "WN" not in text and "LAX" not in text and "SFO" not in text):
+        return text
 
     prompt = (
         "You are Jarvis. Rewrite the following for a voice response to " + address + ".\n"
-        "Rules:\n"
+        + ("They asked to hear more. They have already heard:\n"
+           + "\n".join(f'"{said}"' for said in already_said) + "\n"
+           "Say only what they haven't heard yet: never repeat an item from above. If nothing "
+           "is left, say only that that was everything.\n" if already_said else "")
+        + "Rules:\n"
         "- Maximum 3 items — pick the most urgent or soonest due\n"
         "- Under 60 words total\n"
         "- Natural spoken sentences, no markdown, no bullets\n"
@@ -818,9 +1061,8 @@ def _truncate_for_voice(text, speaker):
         messages=[{"role": "user", "content": prompt}],
         extra_body=llm.fast(),
     )
-    truncated = llm.text(resp)
-    has_more = "want to hear" in truncated.lower()
-    return {"truncated": truncated, "has_more": has_more}
+    return llm.text(resp) or text
+
 
 # ── Routing prompt ────────────────────────────────────────────────────────────
 
@@ -864,7 +1106,8 @@ def _build_routing_prompt(text, speaker, history, voice_mode=False, task_hint=No
         + hint +
         'The user said: "' + text + '"\n\n'
         "Reply with JSON: agent (an agent id, gemini_search, or jarvis), intent (what the user "
-        "wants, in a short sentence), direct_response (your reply if agent is jarvis, else null).\n\n"
+        "wants, in a short sentence that makes sense without the conversation), direct_response "
+        "(your reply if agent is jarvis, else null).\n\n"
         "Route to 'jarvis' only for greetings, small talk, questions about Jarvis himself, or "
         "questions about the household answered by the facts above.\n"
         "Route to 'gemini_search' for general knowledge or current events questions.\n"
@@ -873,6 +1116,10 @@ def _build_routing_prompt(text, speaker, history, voice_mode=False, task_hint=No
         + ("If agent is 'jarvis', write direct_response as one or two natural spoken sentences — no markdown. "
            + NO_COURTESY_QUESTION + "\n"
            if voice_mode else "") +
+        "direct_response is only words: never say in it that you sent, booked, set, changed, erased or switched "
+        "on something. If no agent can do what they ask, say that you can't. You can text "
+        + household.everyone() + ", but only right away, and only when the request starts with it: \"text\", the "
+        "name, the message.\n"
         "IMPORTANT: will_due is for ALL personal tasks and to-dos. andy_mann is ONLY for home maintenance tasks.\n"
         "If someone says 'add X to my to-do list' or 'add X to my task list' — always route to will_due.\n"
         "If someone says 'add X to my maintenance list' or X is clearly home-related — route to andy_mann.\n"
@@ -891,7 +1138,10 @@ def _parse_timer_intent(text: str) -> dict:
         "Rules:\n"
         "- set_timer: for duration-based ('in 20 minutes', 'for 1 hour'); seconds = total seconds\n"
         "- set_alarm: for a specific clock time ('at 7pm', 'at 7:30'); alarm_time = 24-hour HH:MM\n"
-        "- name: extract from request ('pizza timer' → 'pizza', 'pasta timer for 10 min' → 'pasta'), default 'timer'\n"
+        "- name: extract from request ('pizza timer' → 'pizza', 'pasta timer for 10 min' → 'pasta'), "
+        "null when it has no name of its own ('the timer', 'my alarm')\n"
+        "- cancel: when the request tells it apart by its length or time, give that: 'the 5 minute timer' → "
+        "seconds 300, 'the second 5 minute timer' → name 'second 5 minute', 'my 7:30 alarm' → alarm_time 07:30\n"
         "- list: asking which timers or alarms are set, or how much time is left on one\n"
         "- 'half an hour' = 1800, 'quarter hour' = 900\n\n"
         f"Request: \"{text}\""
@@ -916,10 +1166,34 @@ def _next_occurrence(hhmm: str) -> float:
     return target.timestamp()
 
 
+def _timer_name(name):
+    """"pasta" for "the pasta timer"; "" when it has no name of its own."""
+    name = re.sub(r"^(?:the|my|our|a|an)\s+", "", (name or "").lower().strip())
+    return re.sub(r"\s*\b(?:timer|alarm)s?$", "", name).strip()
+
+
+def _new_timer_name(name):
+    """The same for one that's being set, where "5 minute" or "7:30 am" isn't a
+    name either: that is how the ones without a name are told apart."""
+    name = _timer_name(name)
+    return name if re.sub(r"\b(?:\d+|an?|and|half|quarter|hours?|minutes?|mins?|seconds?|secs?|[ap]m|o'clock|"
+                          r"fifteen|twenty|thirty|forty|fifty|sixty|ninety|"
+                          rf"{'|'.join(task_list.NUMBER_WORDS)})\b|[^\w']", "", name) else ""
+
+
+def _timer_kind(text):
+    """"timer" or "alarm" when the request names one kind, else None."""
+    timer, alarm = _contains(text, ["timer", "timers"]), _contains(text, ["alarm", "alarms"])
+    return None if timer == alarm else "timer" if timer else "alarm"
+
+
 def _handle_timer(text: str) -> str:
-    """Handle all timer/alarm/time requests (voice only). Returns spoken response."""
+    """Handle all timer/alarm/time requests (voice only, except the time).
+    Returns spoken response."""
     try:
         timer_manager = _timers()
+        if _asks_only_the_time(text):     # no Claude call to read a clock
+            return f"It's {timer_manager.get_current_time()}."
         # "How much time is left?" — straight from the running timers
         if _is_timer_status(text):
             return timer_manager.list_timers()
@@ -931,24 +1205,25 @@ def _handle_timer(text: str) -> str:
  
         elif action == "set_timer":
             seconds = intent.get("seconds")
-            name = intent.get("name") or "timer"
             if not seconds:
                 return "I didn't catch how long to set the timer for. Could you try again?"
-            return timer_manager.set_timer(name, int(seconds))
+            return timer_manager.set_timer(_new_timer_name(intent.get("name")), int(seconds),
+                                           change=_contains(text, TIMER_CHANGE_WORDS))
  
         elif action == "set_alarm":
             alarm_time = intent.get("alarm_time")
-            name = intent.get("name") or "alarm"
             if not alarm_time:
                 return "I didn't catch what time to set the alarm for. Could you try again?"
-            return timer_manager.set_alarm(name, _next_occurrence(alarm_time))
+            return timer_manager.set_alarm(_new_timer_name(intent.get("name")), _next_occurrence(alarm_time),
+                                           change=_contains(text, TIMER_CHANGE_WORDS))
  
         elif action == "cancel":
-            name = intent.get("name") or "timer"
-            return timer_manager.cancel_timer(name)
+            return timer_manager.cancel_timer(_timer_name(intent.get("name")), _timer_kind(text) or "timer",
+                                              intent.get("seconds"), intent.get("alarm_time"))
  
         elif action == "cancel_all":
-            return timer_manager.cancel_all()
+            # "cancel all my timers" leaves tomorrow's alarm alone
+            return timer_manager.cancel_all(_timer_kind(text))
  
         elif action == "list":
             return timer_manager.list_timers()
@@ -1014,123 +1289,78 @@ def _web_search(query, speaker, voice_mode=True, facts=None):
         return "I wasn't able to find an answer to that right now."
 
 
-def _search(text, speaker, voice_mode, people=()):
+def _search(text, speaker, voice_mode, people=(), meaning=None):
+    """meaning: the request in one full sentence, as Claude understood it from
+    the conversation. A follow-up ("what about tomorrow?") means nothing to
+    Gemini on its own, and it isn't sent the conversation itself."""
     facts = memory.relevant(text, people, web_only=True)
     if facts:
         print(f"[Memory] Web context: {[f['fact'] for f in facts]}", flush=True)
-    return _web_search(text, speaker, voice_mode, facts)
+    query = f"{text}\n(They mean: {meaning})" if meaning else text
+    return _web_search(query, speaker, voice_mode, facts)
 
 
-# ── Merge multi-agent responses ───────────────────────────────────────────────
+# ── Overview: the to-do list and home maintenance together ────────────────────
 
-REJECTION_PHRASES = [
-    "outside the scope", "not for me", "home maintenance only",
-    "can't help with", "wrong assistant", "not my area",
-    "not something i can", "that's not", "i don't handle"
-]
+def _overview(text, speaker, voice_mode, chat_id):
+    """ "What do I have today?" Each agent sends its tasks as data, so the
+    answer needs no AI call and nothing in it can be invented."""
+    agents = _fan_out_agents()
+    params = {"original_message": text, "list_tasks": True}
+    with ThreadPoolExecutor(max_workers=len(agents)) as pool:
+        results = list(pool.map(
+            lambda a: dispatch(a, text, params, speaker, voice_mode=voice_mode, chat_id=chat_id), agents))
 
+    # When an agent couldn't answer, say so: a list without its part looks complete
+    missing = [registry_agent(a)["display_name"] for a, r in zip(agents, results) if r.get("status") != "list"]
+    note = f"I couldn't get an answer from {' or '.join(missing)}"
+    if missing:
+        print(f"[Router] No tasks from {', '.join(missing)}: {[r.get('status') for r in results]}", flush=True)
+    if len(missing) == len(agents):
+        return {"response_text": note + ". Please try again in a moment.", "full_response": None, "force_text": False}
 
-def _render_task_list(task_lists):
-    """Combine structured task lists from several agents in code (no LLM, so
-    nothing can be invented). task_lists: [(agent_id, [task dicts])]"""
-    tasks = [{**t, "_source": source} for source, items in task_lists for t in items
-             if (t.get("status") or "Pending") != "Done"]
-    if not tasks:
-        return "Nothing pending — you're all caught up! 🎉"
-
-    def score(t):
-        try:
-            return int(t.get("score") or 5)
-        except (TypeError, ValueError):
-            return 5
-    tasks.sort(key=score)
-    lines = ["📋 *Your combined list:*", ""]
-    for t in tasks:
-        prio = f" _{t['priority']}_" if t.get("priority") else ""
-        home = " 🏠" if t["_source"] == "andy_mann" else ""
-        lines.append(f"• {t.get('task')}{prio}{home}")
-    return "\n".join(lines)
-
-
-def _merge(text, speaker, results, voice_mode):
-    """results: [(agent_id, dispatch result)] from the fan-out."""
-    # Every agent returned a structured list: compose in code
-    if results and all(r.get("status") == "list" for _, r in results):
-        full = _render_task_list([(aid, r.get("tasks", [])) for aid, r in results])
-        return _render({"response_text": full, "voice_text": None}, speaker, voice_mode)
-
-    valid = [(aid, r) for aid, r in results
-             if (r.get("response_text") or "").strip()
-             and not any(p in r["response_text"].lower() for p in REJECTION_PHRASES)]
-    if not valid:
-        return {"response_text": "I wasn't able to get a response. Please try again.",
-                "full_response": None, "force_text": False}
-    if len(valid) == 1:
-        return _render(valid[0][1], speaker, voice_mode)
-
-    sections = "\n\n".join(
-        "=== " + registry_agent(aid)["display_name"].upper() + " ===\n" + r["response_text"] for aid, r in valid
-    )
-    prompt = (
-        "You are Jarvis. Merge the following agent responses into a single clean response for "
-        + _address(speaker) + ".\n\n"
-        f"Today is {datetime.now(PT).strftime('%A %B %d, %Y')}.\n\n"
-        "Original request: \"" + text + "\"\n\n"
-        "Agent responses:\n" + sections + "\n\n"
-        "CRITICAL RULES:\n"
-        "- ONLY report information explicitly present in the agent responses above\n"
-        "- NEVER invent, assume, or extrapolate any tasks, appointments, flights, or events\n"
-        "- NEVER mention that an agent rejected or couldn't handle something\n"
-        "- Be concise — lead with the most urgent or time-sensitive items\n"
-        "- If no time interval was specified, only include items due THIS WEEK\n"
-        "- Do not repeat yourself or pad the response\n"
-        "- Use Telegram Markdown\n"
-        # Voice: write the spoken version in the same call (saves a round-trip)
-        + ("\nAfter the merged response, add ONE final line starting with VOICE| followed by "
-           "a spoken version on a single line: natural sentences, no markdown, at most 3 items "
-           "(most urgent first), under 60 words, never flight numbers or airport codes. Only if "
-           "you left items out, end it with \"There are a few more — want to hear them?\"\n"
-           if voice_mode else "")
-    )
-    resp = client.messages.create(
-        model=ROUTER_MODEL,
-        max_tokens=950,
-        messages=[{"role": "user", "content": prompt}],
-        extra_body=llm.fast(),
-    )
-    full_text, voice_text = _split_voice(llm.text(resp))
-    return _render({"response_text": full_text, "voice_text": voice_text}, speaker, voice_mode)
+    tasks = [t for r in results if r.get("status") == "list" for t in r.get("tasks") or []]
+    name, days = _address(speaker), task_list.days_asked(text)
+    full = task_list.render(tasks, name) or task_list.nothing_due(days)
+    said = task_list.spoken(tasks, name, days)
+    if missing:
+        note += ", so this may be incomplete."
+        # Spoken first: the list may end with a question Jarvis waits to hear answered
+        full, said = f"{full}\n\n⚠️ {note}", f"{note} {said}"
+    return {"response_text": said if voice_mode else full, "full_response": full, "force_text": False}
 
 
 # ── Main route function ───────────────────────────────────────────────────────
 
-ROUTING_LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate to routing_log.csv.1 beyond this
+LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate to <name>.csv.1 beyond this
+
+
+def _loggable(text):
+    """Routing and shadow logs keep request text (it's what the classifier
+    learns from) — but never one that looks like a password or a code."""
+    return not memory.is_secret(text)
+
+
+def _append_csv(path, header, text, *values):
+    """Add one timestamped row about a request. Never raises."""
+    if not _loggable(text):
+        return
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > LOG_MAX_BYTES:
+            os.replace(path, path + ".1")  # keep one previous file
+        new = not os.path.exists(path)
+        with open(path, "a", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["timestamp", "text", *header])
+            w.writerow([datetime.now(PT).isoformat(), text, *values])
+    except Exception as e:
+        print(f"[Router] Log error ({os.path.basename(path)}): {e}", flush=True)
 
 
 def _log_routing_decision(text: str, agent: str, method: str):
-    import csv
-    pt = pytz.timezone(TIMEZONE)
-    from jarvis_core.config import home_path
-    log_path = home_path("routing_log.csv")
-    try:
-        if os.path.exists(log_path) and os.path.getsize(log_path) > ROUTING_LOG_MAX_BYTES:
-            os.replace(log_path, log_path + ".1")  # keep one previous file
-    except OSError:
-        pass
-    file_exists = os.path.exists(log_path)
-    try:
-        with open(log_path, "a", newline="") as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                writer.writerow(["timestamp", "text", "agent", "method"])
-            writer.writerow([
-                datetime.now(pt).isoformat(),
-                text,
-                agent,
-                method
-            ])
-    except Exception as e:
-        print(f"[Router] Log error: {e}", flush=True)
+    _append_csv(ROUTING_LOG_PATH, ["agent", "method"], text, agent, method)
+
 
 def _local_route(text: str) -> str | None:
     t = text.lower().strip()
@@ -1139,8 +1369,9 @@ def _local_route(text: str) -> str | None:
     if _contains(t, SHOPPING_WRITE_TRIGGERS) or _contains(t, SHOPPING_READ_TRIGGERS):
         return "shawn_ping"
 
-    # Flights — unambiguous, always Drew Parture
-    if _contains(t, FLIGHT_TRIGGERS):
+    # Flights — always Drew Parture, unless it's about the price or tracking it
+    # (Miles Ahead's job): Claude decides those
+    if _contains(t, FLIGHT_TRIGGERS) and not _contains(t, FARE_WORDS):
         return "drew_parture"
 
     # Thermostat — Ray Mote, when installed
@@ -1169,10 +1400,30 @@ ROUTER_SHADOW_PATH = home_path("router_shadow.csv")
 
 
 def keyword_label(text):
-    """Where today's keyword rules send a request (an agent / gemini_search), or None."""
+    """What today's keyword rules make of a request: an agent, gemini_search, or
+    something handled here ("message", "brief_done", "memory", "timer",
+    "music", "multi"); None when they leave it to Claude. Same order as
+    route(). Only agents and gemini_search are learned by the classifier."""
+    if _message_request(text):
+        return "message"
+    if task_list.done_numbers(text):
+        return "brief_done"
+    if memory.ENABLED and memory.is_command(text):
+        return "memory"
+    if _is_timer_request(text):
+        return "timer"
+    if _is_music_request(text):
+        return "music"
+    if _fan_out_agents() and _is_multi_agent(text):
+        return "multi"
     if _is_web_search(text):
         return "gemini_search"
     return _local_route(text)
+
+
+def _fan_out_agents():
+    """Agents asked together for overview questions — those installed."""
+    return [a for a in ("will_due", "andy_mann") if registry_agent(a)]
 
 
 def _classifier_labels():
@@ -1193,30 +1444,32 @@ def _classifier_trusted(prediction):
             and similarity >= CLASSIFIER_MIN_SIMILARITY)
 
 
-def _log_router_shadow(text, prediction, claude_agent):
-    import csv
-    label, confidence, similarity = prediction
+def _predict(text):
+    """The classifier's guess (label, confidence, similarity), or None when it
+    is off or fails. A few milliseconds, on the Pi."""
+    if CLASSIFIER_MODE not in ("shadow", "on"):
+        return None
     try:
-        new = not os.path.exists(ROUTER_SHADOW_PATH)
-        with open(ROUTER_SHADOW_PATH, "a", newline="") as f:
-            w = csv.writer(f)
-            if new:
-                w.writerow(["timestamp", "text", "predicted", "confidence", "similarity", "claude_agent"])
-            w.writerow([datetime.now(PT).isoformat(), text, label or "", f"{confidence:.3f}",
-                        f"{similarity:.3f}", claude_agent])
+        return classifier.predict(text)
     except Exception as e:
-        print(f"[Router] Shadow log error: {e}", flush=True)
+        print(f"[Router] Classifier error: {e}", flush=True)
+        return None
+
+
+def warm_up():
+    """Train the classifier at start-up, so the first request doesn't wait for it."""
+    _predict("hello")
+
+
+def _log_router_shadow(text, prediction, claude_agent):
+    label, confidence, similarity = prediction
+    _append_csv(ROUTER_SHADOW_PATH, ["predicted", "confidence", "similarity", "claude_agent"],
+                text, label or "", f"{confidence:.3f}", f"{similarity:.3f}", claude_agent)
 
 
 def offline_decision(text):
     """Where a request would go without any cloud call: keyword rules, then the
     classifier's best guess. Used to compare transcripts (speech-to-text shadow)."""
-    if _is_timer_request(text):
-        return "timer"
-    if _is_music_request(text):
-        return "music"
-    if _is_multi_agent(text):
-        return "multi"
     return keyword_label(text) or classifier.predict(text)[0] or "unknown"
 
 
@@ -1228,12 +1481,7 @@ def _route_with_haiku(text, speaker, history, voice_mode, task_hint=None, facts=
         _log_routing_decision(text, local_agent, "local")
         return local_agent, text, None, "local"
 
-    prediction = None
-    if CLASSIFIER_MODE in ("shadow", "on"):
-        try:
-            prediction = classifier.predict(text)
-        except Exception as e:
-            print(f"[Router] Classifier error: {e}", flush=True)
+    prediction = _predict(text)
     if (CLASSIFIER_MODE == "on" and prediction and not task_hint
             and _classifier_trusted(prediction)):
         label, confidence, _ = prediction
@@ -1273,7 +1521,9 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
     Main entry point for both the voice loop and Telegram. Returns:
       {"response_text": str, "full_response": str|None, "force_text": bool}
     plus "ignored": True when, by voice, the text wasn't meant for Jarvis
-    (overheard conversation): say nothing.
+    (overheard conversation): say nothing;
+    and "speaker" when the request itself said who the reply is for (the
+    answer to "Gio or Kenz?", "send it to Kenz").
     voice_mode: reply should be spoken (short, no markdown).
     channel:    "voice" (the Pi speaker) or "telegram".
     task_sources: today's per-agent lists from the morning brief; loaded from
@@ -1284,19 +1534,24 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
                 None when identity is known otherwise (Telegram).
     """
     history = history or []
+    chat = _chat_key(channel, chat_id)
+    asker = speaker       # who is talking, if known (never a guess from the text)
     print(f"[Router] Input: {text[:80]} speaker={speaker} channel={channel}", flush=True)
 
     # Speaker unknown (voice ID off): is this the answer to "Gio or Kenz?"
     if speaker is None:
-        answer = _owner_answer(text, channel)
+        answer = _owner_answer(text, chat)
         if answer:
             original, who = answer
             print(f"[Router] Owner answer → {who}: re-running {original[:60]!r}", flush=True)
-            return route(original, who, history, last_full, voice_mode, channel, task_sources, chat_id,
-                         voice_status)
+            out = route(original, who, history, last_full, voice_mode, channel, task_sources, chat_id,
+                        voice_status)
+            name = _speaker_from_text(text)          # None for "both of us"
+            return {**out, "speaker": name} if name else out
 
-    # The answer to an agent's question ("Upstairs or downstairs?")
-    answering = _agent_answer(text, channel)
+    # The answer to an agent's question ("Upstairs or downstairs?"), or Jarvis's
+    answering = _agent_answer(text, chat)
+    asked = _own_question(chat)
 
     # Who the request is for: the known speaker, else a name said in it
     named = _speaker_from_text(text) if speaker is None else None
@@ -1306,6 +1561,12 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
     speaker = speaker or named or DEFAULT_SPEAKER
 
     try:
+        # An alarm is ringing: "stop", "okay, I'm up"
+        if channel == "voice" and _stops_alarm(text):
+            off = _timers().stop_ringing()
+            if off:
+                return {"response_text": off, "full_response": off, "force_text": False}
+
         if answering:
             blocked = _gate(access(answering), voice_status)
             if blocked:
@@ -1313,28 +1574,88 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
             print(f"[Router] Answer to {answering}'s question", flush=True)
             result = dispatch(answering, text, {"original_message": text}, speaker,
                               voice_mode=voice_mode, chat_id=chat_id)
-            _remember_question(result, answering, channel)
+            _remember_question(result, answering, chat)
             return _render(result, speaker, voice_mode)
 
-        # Text me that
-        if _is_text_me(text, last_full) and last_full:
-            return _gate("personal", voice_status) or {
-                "response_text": last_full, "full_response": last_full, "force_text": True}
+        # "Are you sure?", after "forget everything"
+        if asked.get("erase_memory"):
+            blocked = _gate("household", voice_status)
+            if blocked:
+                return blocked
+            if ERASE_YES_RE.fullmatch(_bare(text)):
+                return _say(memory.forget_all())
+            if ERASE_NO_RE.fullmatch(_bare(text)):
+                return _say("Okay, I'll keep everything.")
 
-        # Hear more (replays the last answer, which may have been personal)
-        if _is_hear_more(text, last_full) and last_full:
+        # "Text Kenz the shopping list": look that up, then send it
+        to, what = _send_to(text)
+        if to and what.endswith("list"):
             blocked = _gate("personal", voice_status)
             if blocked:
                 return blocked
-            if voice_mode:
-                result = _truncate_for_voice(last_full, speaker)
-                return {"response_text": result["truncated"], "full_response": None, "force_text": False}
-            return {"response_text": last_full, "full_response": None, "force_text": False}
+            out = route(what, asker, None, None, False, channel, task_sources, chat_id, voice_status)
+            if out.get("failed") or not out["full_response"]:
+                return out
+            name = household.display_name(to)
+            return _say(f"I've sent {name} {what}." if _text_for(asker, to, out["full_response"])
+                        else f"Sorry, I couldn't send that to {name}.")
+
+        # "Text Kenz I'm late", or what to tell Kenz when that was asked
+        request = text
+        if asked.get("message_to"):
+            if NEVER_MIND_RE.fullmatch(_bare(text)):
+                return _say("Okay, nothing sent.")
+            if re.match(r"(?:that|to)\b", _bare(text)) or keyword_label(text) is None:
+                request = f"tell {asked['message_to']} {text}"
+        message = _message_request(request)
+        if message:
+            blocked = _gate("personal", voice_status)
+            if blocked:
+                return blocked
+            out = _pass_on(*message, request, asker, chat)
+            if out:
+                return out
+
+        # "Text me the shopping list": look that up, then send it
+        subject = _text_me_subject(text)
+        if subject:
+            blocked = _gate("personal", voice_status)
+            if blocked:
+                return blocked
+            out = route(subject, asker, history, last_full, False, channel, task_sources, chat_id, voice_status)
+            if chat in _pending_owner:              # "Gio or Kenz?" — ask first, then send
+                _pending_owner[chat]["text"] = text
+                return out
+            return {**out, "force_text": bool(out.get("full_response"))}
+
+        # Text me that
+        said = [h["content"] for h in history if h["role"] == "assistant"]
+        last_said = said[-1] if said else None
+        if last_full and _is_text_me(text, last_full, last_said):
+            blocked = _gate("personal", voice_status)
+            if blocked:
+                return blocked
+            if channel != "voice" and to and to != asker:      # by voice, whoever asks may be the one named
+                sent = _text_for(asker, to, last_full)
+                name = household.display_name(to)
+                return {"response_text": f"Sent to {name}." if sent else f"Sorry, I couldn't send that to {name}.",
+                        "full_response": last_full, "force_text": False}
+            return {"response_text": last_full, "full_response": last_full, "force_text": True, "speaker": to}
+
+        # Hear more: go on with the last answer (which may have been personal).
+        # If all of it was already said, it's a question for Claude, who sees
+        # the conversation ("tell me more" after a short web answer)
+        if last_full and last_full != last_said and _is_hear_more(text, last_full, last_said):
+            blocked = _gate("personal", voice_status)
+            if blocked:
+                return blocked
+            more = _truncate_for_voice(last_full, speaker, said[-3:]) if voice_mode else last_full
+            return {"response_text": more, "full_response": last_full, "force_text": False}
 
         # "1 is done" — a task numbered in today's brief. Typed, "3" is enough;
         # by voice it must say done ("3 is done"), never a bare "three"
-        numbers = _brief_numbers(text)
-        if numbers and channel == "voice" and not _says_done(text):
+        numbers = task_list.done_numbers(text)
+        if numbers and channel == "voice" and not task_list.says_done(text):
             print(f"[Router] {numbers} without 'done' by voice — not ticking off", flush=True)
             numbers = None
         if numbers:
@@ -1345,7 +1666,7 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
                 if blocked:
                     return blocked
                 if not owner_known and any(needs_speaker(a) for a in lists):
-                    return _ask_owner(text, channel)
+                    return _ask_owner(text, chat)
                 print(f"[Router] Brief items {numbers} done", flush=True)
                 _log_routing_decision(text, "brief_done", "local")
                 response_text = _complete_from_brief(numbers, items, speaker, chat_id)
@@ -1356,17 +1677,18 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
             blocked = _gate("household", voice_status)
             if blocked:
                 return blocked
-            response_text = memory.handle_command(text, people[0] if len(people) == 1 else None,
-                                                  people, voice_mode)
+            response_text = memory.handle_command(text, asker, people, voice_mode)
+            if memory.command(text)[0] == "forget_all":
+                return _ask(response_text, chat, erase_memory=True)
             # "What do you know?" by voice reads the latest few; "text me that"
             # then sends the whole list
             full = (memory.describe(people) if voice_mode and memory.command(text)[0] == "list"
                     else response_text)
             return {"response_text": response_text, "full_response": full, "force_text": False}
 
-        # Timers and alarms ring on the Pi speaker only
+        # Timers and alarms ring on the Pi speaker only (the time is fine anywhere)
         if _is_timer_request(text):
-            if channel != "voice":
+            if channel != "voice" and not _asks_only_the_time(text):
                 return {"response_text": "Timers and alarms live on the speaker — just ask me out loud.",
                         "full_response": None, "force_text": False}
             response_text = _handle_timer(text)
@@ -1382,22 +1704,16 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
             response_text = _handle_music(text)
             return {"response_text": response_text, "full_response": None, "force_text": False}
 
-        # Multi-agent fan-out — both agents asked at the same time
-        # (only agents present in registry.json — some installs skip one)
-        fan_out = [a for a in ("will_due", "andy_mann") if registry_agent(a)]
+        # An overview — both agents asked at the same time (only those in
+        # registry.json: some installs skip one)
+        fan_out = _fan_out_agents()
         if fan_out and _is_multi_agent(text):
-            agent_ids_ = fan_out
-            blocked = _gate(_strictest([access(a) for a in agent_ids_]), voice_status)
+            blocked = _gate(_strictest([access(a) for a in fan_out]), voice_status)
             if blocked:
                 return blocked
-            if not owner_known and any(needs_speaker(a) for a in agent_ids_):
-                return _ask_owner(text, channel)
-            with ThreadPoolExecutor(max_workers=len(agent_ids_)) as pool:
-                results = list(pool.map(
-                    lambda a: dispatch(a, text, {"original_message": text}, speaker,
-                                       voice_mode=voice_mode, chat_id=chat_id),
-                    agent_ids_))
-            return _merge(text, speaker, list(zip(agent_ids_, results)), voice_mode)
+            if not owner_known and any(needs_speaker(a) for a in fan_out):
+                return _ask_owner(text, chat)
+            return _overview(text, speaker, voice_mode, chat_id)
 
         # Explicit web search
         if _is_web_search(text):
@@ -1430,17 +1746,18 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
             return {"response_text": "", "full_response": None, "force_text": False, "ignored": True}
 
         if agent_id == "gemini_search":
-            response_text = _search(text, speaker, voice_mode, people)
+            meaning = intent if history and intent != text else None
+            response_text = _search(text, speaker, voice_mode, people, meaning)
             return {"response_text": response_text, "full_response": response_text, "force_text": False}
 
         if agent_id in ("none", "null", "", None, "jarvis"):
-            return {"response_text": direct or "Understood.", "full_response": None, "force_text": False}
+            return {"response_text": direct or "Understood.", "full_response": direct, "force_text": False}
 
         blocked = _gate(access(agent_id), voice_status)
         if blocked:
             return blocked
         if not owner_known and needs_speaker(agent_id):
-            return _ask_owner(text, channel)
+            return _ask_owner(text, chat)
 
         result = dispatch(agent_id, intent, params, speaker, voice_mode=voice_mode, chat_id=chat_id)
 
@@ -1450,12 +1767,12 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
             if blocked:
                 return blocked
             if not owner_known and needs_speaker(task_hint):
-                return _ask_owner(text, channel)
+                return _ask_owner(text, chat)
             print(f"[Router] {agent_id} couldn't find it → retrying on {task_hint}", flush=True)
             agent_id = task_hint
             result = dispatch(task_hint, intent, params, speaker, voice_mode=voice_mode, chat_id=chat_id)
 
-        _remember_question(result, agent_id, channel)
+        _remember_question(result, agent_id, chat)
         return _render(result, speaker, voice_mode)
 
     except Exception as e:
@@ -1463,8 +1780,3 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
         print(f"[Router] Error: {e}", flush=True)
         print(traceback.format_exc(), flush=True)
         return {"response_text": "Something went wrong. Please try again.", "full_response": None, "force_text": False}
-
-
-# Public names used by the voice loop for the guest web-search path
-is_web_search = _is_web_search
-web_search = _web_search

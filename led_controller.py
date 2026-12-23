@@ -19,10 +19,6 @@ def is_quiet_hours():
     return hour >= QUIET_START_HOUR or hour < QUIET_END_HOUR
 
 
-# Older name still used below (was referenced but never defined, which made
-# uncertain()/unauthorized()/error() crash the voice loop)
-_is_sleep_hours = is_quiet_hours
-
 try:
     from blinkstick import blinkstick
     _stick = blinkstick.find_first()
@@ -71,7 +67,6 @@ def _set_one(i, r, g, b):
 
 def _stop_animation():
     """Stop the current animation thread and wait for it to finish."""
-    global _anim_thread
     _stop_event.set()
     if _anim_thread and _anim_thread.is_alive():
         _anim_thread.join(timeout=1.0)
@@ -93,12 +88,17 @@ def _start_animation(fn, *args):
 # ── Animation functions ───────────────────────────────────────────────────────
 
 def _anim_breathe(r, g, b, min_bright=0.03, max_bright=0.12, period=4.0):
-    """Gentle sine-wave breathe. Runs forever until stopped."""
+    """Gentle sine-wave breathe. Runs forever until stopped — all day, so
+    frames that look the same as the last one aren't sent again."""
+    shown = None
     while not _stop_event.is_set():
         t = time.time()
         # Sine wave between min and max brightness
         factor = min_bright + (max_bright - min_bright) * (0.5 + 0.5 * math.sin(2 * math.pi * t / period))
-        _set_all(r * factor, g * factor, b * factor)
+        color = (int(r * factor), int(g * factor), int(b * factor))
+        if color != shown:
+            _set_all(*color)
+            shown = color
         _stop_event.wait(timeout=0.05)
 
 
@@ -187,32 +187,25 @@ def identified(speaker: str):
     else:
         _start_animation(_anim_pulse_then_solid, 0, 255, 0)
 
+
 def public_query():
-    """White — public query, no voice ID required."""
-    if is_quiet_hours():
-        return
-    _set_all(150, 150, 150)
-    
+    """White — voice not recognized: only public requests are answered."""
+    _start_animation(_set_all, 150, 150, 150)
+
+
 def uncertain():
     """Orange slow blink — voice ID uncertain."""
-    if _is_sleep_hours():
-        return
     _start_animation(_anim_blink, 255, 80, 0)
 
 
 def unauthorized():
-    """Red fast blink x3 then off."""
-    if _is_sleep_hours():
-        return
+    """Red fast blink x5 then off."""
     _start_animation(_anim_fast_blink_then_off, 255, 0, 0)
 
 
 def error():
-    """Red — system error. Off during sleep hours."""
-    if _is_sleep_hours():
-        off()
-        return
-    _set_all(200, 0, 0)
+    """Red — something failed (shown while Jarvis apologizes)."""
+    _start_animation(_set_all, 200, 0, 0)
 
 
 def off():

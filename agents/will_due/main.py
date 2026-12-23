@@ -2,14 +2,15 @@ from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 import os
 from datetime import datetime
+from jarvis_core import service
 from jarvis_core.config import TIMEZONE
 
 import pytz
-import requests
 
 load_dotenv()
 
-from agent import process_message
+import sheets
+from agent import complete_tasks, list_tasks, process_message
 
 app = Flask(__name__)
 
@@ -17,7 +18,6 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ALLOWED_CHAT_IDS = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",")]
 GIO_CHAT_ID = os.getenv("GIO_CHAT_ID", "")
 KENZ_CHAT_ID = os.getenv("KENZ_CHAT_ID", "")
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 PT = pytz.timezone(TIMEZONE)
 MAX_HISTORY = 6  # 3 exchanges
@@ -63,16 +63,7 @@ def update_history(speaker, user_message, assistant_reply):
 
 
 def send_telegram(chat_id, message):
-    url = f"{TELEGRAM_API}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
-    try:
-        resp = requests.post(url, json=payload, timeout=10)
-        if resp.status_code != 200:
-            print(f"[Telegram] Markdown failed: {resp.text}, retrying plain", flush=True)
-            payload.pop("parse_mode")
-            requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print(f"Telegram error: {e}", flush=True)
+    return service.send_telegram(TELEGRAM_TOKEN, chat_id, message)
 
 
 @app.route("/")
@@ -106,7 +97,7 @@ def handle_telegram_update(update):
     history = get_history(speaker)
 
     try:
-        result = process_message(text, sender_name, chat_id, history)
+        result = process_message(text, sender_name, history, own_chat=True)
         reply = result["response_text"]
         update_history(speaker, text, reply)
         send_telegram(chat_id, reply)
@@ -119,23 +110,29 @@ def handle_telegram_update(update):
 
 @app.route("/jarvis", methods=["POST"])
 def jarvis_handler():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
 
     data = request.get_json() or {}
     intent = data.get("intent", "")
     speaker = data.get("speaker", "gio")
     sender_name = "Gio" if speaker == "gio" else "Kenz"
-    chat_id = GIO_CHAT_ID if speaker == "gio" else KENZ_CHAT_ID
-    message = data.get("params", {}).get("original_message", intent)
+    params = data.get("params", {})
+    message = params.get("original_message", intent)
     voice_mode = data.get("voice_mode", False)
     print(f"[Will Due] Received: {message[:80]}", flush=True)
 
     history = get_history(speaker)
 
     try:
-        result = process_message(message, sender_name, chat_id, history, voice_mode=voice_mode)
+        # Two things Jarvis asks for that need no Claude call: the tasks for an
+        # overview, and ticking off exact names (a numbered brief item)
+        if params.get("list_tasks"):
+            result = list_tasks(message, sender_name)
+        elif params.get("complete_tasks"):
+            result = complete_tasks(params["complete_tasks"], sender_name)
+        else:
+            result = process_message(message, sender_name, history, voice_mode=voice_mode)
         response_text = result["response_text"]
         update_history(speaker, message, response_text)
         print(f"[Will Due] status={result['status']} | {response_text[:80]}", flush=True)
@@ -146,30 +143,25 @@ def jarvis_handler():
         return jsonify({
             "response_text": "Something went wrong with the to-do list.",
             "status": "error",
-            "tasks": [],
-            "notify_target": None
+            "tasks": []
         })
 
     return jsonify({
         "response_text": response_text,
         "voice_text": result.get("voice_text"),
         "status": result["status"],
-        "tasks": result.get("tasks", []),
-        "notify_target": None
+        "tasks": result.get("tasks", [])
     })
 
 
 @app.route("/refresh-cache", methods=["POST"])
 def refresh_cache():
-    from sheets import _load_cache, invalidate_cache
-    invalidate_cache()
-    _load_cache()
+    sheets.cache.refresh()
     return jsonify({"status": "ok", "message": "Cache refreshed"})
 
 
-# Pre-warm cache at startup
+# Read the sheet at start-up, so the first request doesn't wait for it
 try:
-    from sheets import _load_cache
-    _load_cache()
+    sheets.cache.refresh()
 except Exception as e:
     print(f"[Startup] Cache pre-warm failed: {e}", flush=True)

@@ -41,7 +41,7 @@ What drives cost, roughly in order:
 | Deepgram | Minutes of audio transcribed | Recording stops ~0.8 s after you stop talking |
 | Anthropic (Claude Haiku) | Tokens per request | Keyword shortcuts skip the routing call for common requests |
 | SerpApi | Searches (Miles Ahead fare checks) | Flights under $55 aren't checked; checks are spaced out |
-| AviationStack | API calls (Drew Parture) | Polling starts 2 h before departure and stops after landing |
+| AviationStack | API calls (Drew Parture) | Polling starts 2 h before departure, pauses in the air and stops after landing: 6–9 calls a flight; the free plan has 100 a month |
 | Gemini | Web answers + a model check every 14 days | — |
 | Google Device Access | US$5 once (Ray Mote, Nest thermostats) | — |
 | Google Sheets / Calendar, Nest API, Telegram | Free | — |
@@ -57,6 +57,6 @@ roughly 30% more tokens. Calls someone is waiting on run with the model's
 "thinking" switched off, for speed; only the nightly memory learning lets it
 think.
 
-To go back to Haiku 4.5, set `CLAUDE_MODEL=claude-haiku-4-5-20251001` and
-restart the services. A single agent can use a different model with
+To go back to Haiku 4.5, put `export CLAUDE_MODEL=claude-haiku-4-5-20251001`
+in `~/.jarvis_env` and restart the services. A single agent can use a different model with
 `ANTHROPIC_MODEL` in its own `.env`.
