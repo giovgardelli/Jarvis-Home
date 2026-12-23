@@ -1,19 +1,17 @@
 from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 import os
-import requests
 
 load_dotenv()
 
 from agent import process_message
-from jarvis_core import household
+from jarvis_core import household, service
 
 app = Flask(__name__)
 
 # Optional: Ray's own Telegram bot. Without it, Jarvis's bot and the speaker reach Ray.
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ALLOWED_CHAT_IDS = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if x.strip()]
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 
 def get_speaker(chat_id):
@@ -23,10 +21,7 @@ def get_speaker(chat_id):
 
 
 def send_telegram(chat_id, message):
-    try:
-        requests.post(f"{TELEGRAM_API}/sendMessage", json={"chat_id": chat_id, "text": message}, timeout=10)
-    except Exception as e:
-        print(f"Telegram error: {e}", flush=True)
+    return service.send_telegram(TELEGRAM_TOKEN, chat_id, message)
 
 
 @app.route("/")
@@ -61,8 +56,7 @@ def handle_telegram_update(update):
 
 @app.route("/jarvis", methods=["POST"])
 def jarvis_handler():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
 
     data = request.get_json() or {}

@@ -108,7 +108,7 @@ for name in andy_mann drew_parture shawn_ping will_due miles_ahead jarvis ray_mo
   printf "  %-13s :%s -> " "$name" "$p"
   reply=""
   for _ in $(seq 1 15); do
-    if reply=$(curl -s -m 2 "http://127.0.0.1:$p/"); then break; fi
+    if reply=$(curl -sf -m 2 "http://127.0.0.1:$p/"); then break; fi
     reply=""
     sleep 2
   done

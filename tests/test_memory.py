@@ -78,14 +78,44 @@ class Commands(MemoryBase):
                          "Done — I've forgotten that the household's team is the Mariners")
         self.assertEqual(self.facts(), ["Kenz's aunt is called Rosa"])
         self.assertIn("couldn't find", self.m.forget("our dog's name"))
-        self.assertEqual(self.m.handle_command("forget everything"), "Done — my household memory is now empty.")
+        self.assertTrue(self.m.handle_command("forget everything").endswith("Are you sure?"))
+        self.assertEqual(self.facts(), ["Kenz's aunt is called Rosa"], "asks first (the router takes the answer)")
+        self.assertEqual(self.m.forget_all(), "Done — my household memory is now empty.")
         self.assertEqual(self.facts(), [])
+
+    def test_only_the_whole_request_wipes_the_memory(self):
+        for text in ("forget everything", "Jarvis, please forget everything you know about us.",
+                     "can you wipe your memory", "erase your entire memory"):
+            self.assertEqual(self.m.command(text), ("forget_all", None), text)
+        self.learn([fact("The household's plumber is Pat Reyes", "plumber"),
+                    fact("The household's team is the Mariners", "game")])
+        self.m.handle_command("forget everything I just said")
+        self.assertEqual(len(self.facts()), 2)
+        self.m.handle_command("forget everything about the plumber")
+        self.assertEqual(self.facts(), ["The household's team is the Mariners"])
+
+    def test_the_asker_is_whoever_is_talking_not_whoever_is_named(self):
+        seen = []
+        saved = self.m.remember
+        self.m.remember = lambda text, speaker=None: seen.append(speaker) or "ok"
+        try:
+            text = "remember that Kenz's birthday is September 14th and I should order flowers"
+            self.r.route(text, "gio", voice_mode=False, channel="telegram", chat_id=1)
+            self.r.route(text, None)              # voice ID off: unknown, not Kenz
+        finally:
+            self.m.remember = saved
+        self.assertEqual(seen, ["gio", None])
 
     def test_commands_are_not_queued_for_learning(self):
         self.m.record_exchange("what do you remember", "…", "voice")
         self.m.record_exchange("what time is the game", "7pm", "voice", "gio")
         rows = self.m._rows("SELECT * FROM memory_inbox")
         self.assertEqual([(r["user_text"], r["speaker"]) for r in rows], [("what time is the game", "gio")])
+
+    def test_secrets_never_reach_the_inbox(self):
+        self.m.record_exchange("the garage code is 4471, tell the plumber", "Noted.", "voice")
+        self.m.record_exchange("what's the wifi", "The password is hunter2.", "telegram", "gio")
+        self.assertEqual(self.m._rows("SELECT * FROM memory_inbox"), [])
 
 
 class Relevance(MemoryBase):
@@ -308,6 +338,49 @@ class RouterUsesMemory(MemoryBase):
                              channel="voice", voice_status="disabled")
         self.assertTrue(again["force_text"])
         self.assertEqual(again["response_text"], out["full_response"])
+
+    def erase(self, *answers, **who):
+        """Say "forget everything" and these → (the last reply, how many facts are left)."""
+        self.r._pending_own.clear()
+        who = {"channel": "voice", "voice_status": "disabled", **who}
+        for text in ("forget everything", *answers):
+            out = self.r.route(text, who.get("speaker"), **{k: v for k, v in who.items() if k != "speaker"})
+        return out["response_text"], len(self.facts())
+
+    def test_forget_everything_asks_first(self):
+        self.claude({"agent": "jarvis", "intent": "x", "direct_response": "FROM CLAUDE"})
+        question, left = self.erase()
+        self.assertTrue(question.endswith("for good. Are you sure?"), "a question: the microphone opens")
+        self.assertEqual(left, 2)
+        for text in ("no", "No, keep everything.", "never mind", "okay", "hmm, wait", "yeah, no", "yes, forget it", "not sure",
+                     "don't", "please"):
+            self.assertEqual(self.erase(text), ("Okay, I'll keep everything.", 2), text)
+        for text in ("what's Kenz's favourite colour", "yes but keep the birthdays"):
+            self.assertEqual(self.erase(text), ("FROM CLAUDE", 2), text)
+            self.assertEqual(self.erase(text, "yes")[1], 2, "that yes is about something else")
+
+    def test_only_a_clear_yes_erases(self):
+        for text in ("Yes.", "yeah", "yes, please", "Yes, I'm sure", "I am sure", "go ahead", "Okay, do it", "forget everything",
+                     "yes, erase it all", "absolutely", "sure"):
+            self.learn([fact("The household's plumber is Pat Reyes", "plumber")])
+            self.assertEqual(self.erase(text), ("Done — my household memory is now empty.", 0), text)
+
+    def test_a_yes_counts_only_from_whoever_was_asked_and_in_time(self):
+        self.claude({"agent": "jarvis", "intent": "x", "direct_response": "FROM CLAUDE"})
+        gio = dict(speaker="gio", channel="telegram", voice_mode=False, voice_status=None, chat_id=1)
+        self.erase(**gio)
+        self.r.route("yes", None, channel="voice", voice_status="disabled")
+        self.r.route("yes", "kenz", channel="telegram", voice_mode=False, chat_id=2)
+        self.assertEqual(len(self.facts()), 2)
+        self.erase()
+        self.r._pending_own["voice"]["expires"] = 0
+        self.r.route("yes", None, channel="voice", voice_status="disabled")
+        self.assertEqual(len(self.facts()), 2, "a minute later it's about something else")
+        self.erase()
+        out = self.r.route("yes", None, channel="voice", voice_status="unauthorized")
+        self.assertIn("gate", out)
+        self.assertEqual(len(self.facts()), 2, "voice ID on: not from a voice it doesn't know")
+        self.assertEqual(self.erase("yes", **gio)[1], 0)
 
     def test_remember_without_that(self):
         fake = self.claude({"facts": [{"fact": "Kenz's birthday is September 14th", "subject": "kenz",

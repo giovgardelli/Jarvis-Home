@@ -1,19 +1,13 @@
+import calendar
 import os
-from jarvis_core.config import TIMEZONE
-from jarvis_core import llm
+from jarvis_core.config import today
+from jarvis_core import llm, task_list
+from jarvis_core.task_list import parse_date
 import anthropic
-from datetime import date, datetime
-import pytz
-from sheets import _cache, _load_cache, update_last_completed
+from datetime import date, timedelta
+from sheets import get_rows, update_last_completed
 
 client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-
-def _get_tab(name):
-    if _cache.get(name) is None:
-        _load_cache(name)
-    return _cache.get(name) or []
-    
-PT = pytz.timezone(TIMEZONE)
 
 SYSTEM_PROMPT = """You are Andy Mann, a home maintenance assistant for Gio and Kenz.
 
@@ -30,6 +24,10 @@ SCOPE:
 - If asked about personal tasks, shopping, flights, or anything not
   home-related → emit OUT_OF_SCOPE command and say briefly it's not
   something you track.
+- The only change you can make is marking a task as completed. If asked to add
+  or change a task, warranty, contractor or property detail, say in one
+  sentence that it has to be typed into the home maintenance Google Sheet
+  (a one-off reminder can go on the to-do list). Never say it was added.
 
 COMMANDS (include at END of response, never show to user):
 COMPLETE_TASK|exact task name from library
@@ -61,64 +59,69 @@ GENERAL RULES:
 - Never show command lines in your response
 - Be friendly and practical"""
 
-# Queries that ask to SEE maintenance tasks (sets status="list")
-LIST_HINTS = ["maintenance task", "what's due", "whats due", "due this week",
-              "due this month", "home tasks", "maintenance list", "what do i",
-              "upcoming maintenance", "overdue"]
+
+def _next_due(task):
+    """The sheet's Next Due or, when that is blank or from before the last time
+    the task was done, Last Completed + Frequency. None if unknown."""
+    due, done = parse_date(task.get("Next Due")), parse_date(task.get("Last Completed"))
+    every = str(task.get("Frequency Value") or "").strip()
+    unit = str(task.get("Frequency Unit") or "").strip().lower()
+    if done and every.isdigit() and (due is None or due <= done):
+        if unit.startswith(("day", "week")):
+            return done + timedelta(days=int(every) * (7 if unit.startswith("week") else 1))
+        if unit.startswith(("month", "year")):
+            months = done.month - 1 + int(every) * (12 if unit.startswith("year") else 1)
+            year, month = done.year + months // 12, months % 12 + 1
+            return date(year, month, min(done.day, calendar.monthrange(year, month)[1]))
+    return due
 
 
-def _tasks_as_structured(tasks):
-    """Convert task library rows into the contract's task shape."""
-    out = []
-    for t in tasks:
-        out.append({
-            "id": t.get("Task"),
-            "task": t.get("Task"),
-            "owner": "Home",
-            "priority": f"{t.get('Frequency Value')} {t.get('Frequency Unit')}",
-            "score": 3,
-            "status": "Pending",
-            "due": str(t.get("Next Due") or ""),
-            "last_completed": str(t.get("Last Completed") or ""),
-        })
-    return out
+def _library():
+    """The task library. An unreadable one would come out as "nothing is due"."""
+    rows = get_rows("task_library")
+    if rows is None:
+        raise RuntimeError("the task library couldn't be read")
+    return rows
+
+
+def list_tasks(text):
+    """The maintenance an overview question is about ("what do I have today?"),
+    as data and without a Claude call: Jarvis puts it together with the to-do
+    list. Overdue, and due by then: 7 days if it doesn't say."""
+    days = task_list.days_asked(text)
+    days = 7 if days is None else days
+    tasks = [{"task": str(t.get("Task")).strip(), "due": due.isoformat(), "owner": "Home", "home": True}
+             for t in _library() if (due := _next_due(t))]
+    tasks = task_list.by_date(task_list.due_within(tasks, days))
+    return {"response_text": task_list.render(tasks, "") or task_list.nothing_due(days),
+            "voice_text": None, "status": "list", "tasks": tasks}
 
 
 def _build_context():
     """Assemble all four tabs into a context block for Claude."""
-    today = datetime.now(PT)
-    lines = [f"Today is {today.strftime('%A %B %-d, %Y')}.", ""]
+    _library()
 
-    lines.append("=== TASK LIBRARY ===")
-    tasks = _get_tab("task_library")
-    for t in tasks:
-        freq = f"{t.get('Frequency Value')} {t.get('Frequency Unit')}"
-        lines.append(
-            f"Task:{t.get('Task')} | System:{t.get('System')} | Frequency:{freq} | "
-            f"Last Completed:{t.get('Last Completed')} | Next Due:{t.get('Next Due')}"
-        )
+    def task_line(t):
+        due = _next_due(t)
+        return (f"Task:{t.get('Task')} | System:{t.get('System')} | "
+                f"Frequency:{t.get('Frequency Value')} {t.get('Frequency Unit')} | "
+                f"Last Completed:{t.get('Last Completed')} | "
+                f"Next Due:{due.strftime('%-m/%-d/%Y') if due else t.get('Next Due')}")
 
-    lines.append("")
-    lines.append("=== CONTRACTORS ===")
-    for c in _get_tab("contractors"):
-        lines.append(
-            f"{c.get('Trade')}: {c.get('Name')} | {c.get('Phone')} | "
-            f"Rank:{c.get('Rank')} | Notes:{c.get('Notes')}"
-        )
-
-    lines.append("")
-    lines.append("=== WARRANTIES ===")
-    for w in _get_tab("warranties"):
-        lines.append(
+    sections = [
+        ("TASK LIBRARY", "task_library", task_line),
+        ("CONTRACTORS", "contractors", lambda c: (
+            f"{c.get('Trade')}: {c.get('Name')} | {c.get('Phone')} | Rank:{c.get('Rank')} | Notes:{c.get('Notes')}")),
+        ("WARRANTIES", "warranties", lambda w: (
             f"{w.get('Item')} ({w.get('Category')}) | Model:{w.get('Model')} | "
-            f"Vendor:{w.get('Vendor')} | Expires:{w.get('Expiry Date')} | Notes:{w.get('Notes')}"
-        )
-
-    lines.append("")
-    lines.append("=== PROPERTY PROFILE ===")
-    for p in _get_tab("property_profile"):
-        lines.append(f"{p.get('Field')}: {p.get('Value')}")
-
+            f"Vendor:{w.get('Vendor')} | Expires:{w.get('Expiry Date')} | Notes:{w.get('Notes')}")),
+        ("PROPERTY PROFILE", "property_profile", lambda p: f"{p.get('Field')}: {p.get('Value')}"),
+    ]
+    lines = [f"Today is {today().strftime('%A %B %-d, %Y')}."]
+    for title, tab, line in sections:
+        rows = get_rows(tab)
+        lines += ["", f"=== {title} ==="]
+        lines += ["(couldn't be read just now)"] if rows is None else [line(r) for r in rows]
     return "\n".join(lines)
 
 
@@ -126,18 +129,19 @@ from jarvis_core.voice import VOICE_INSTRUCTION, split_voice  # noqa: E402
 
 
 def complete_tasks(names):
-    """Mark these exact task-library names done today — no Claude call, so
-    nothing said earlier can get in the way. Used when Jarvis already knows
-    the names (a numbered task from the morning brief: "1 done")."""
+    """Mark these exact task-library names done today. Called with the names
+    from Claude's COMPLETE_TASK lines, or without a Claude call when Jarvis
+    already knows them (a numbered task from the morning brief: "1 done")."""
     done = [n for n in names if update_last_completed(n)]
     missing = [n for n in names if n not in done]
     parts = []
     if done:
         parts.append(f"Marked {', '.join(done)} as completed today.")
     if missing:
-        parts.append(f"I couldn't find {', '.join(missing)} in the task library.")
+        parts.append(f"I couldn't find {', '.join(missing)} in the task library"
+                     + ("." if done else ", so nothing was marked done."))
     return {"response_text": " ".join(parts), "voice_text": None,
-            "status": "not_found" if missing else "completed", "tasks": []}
+            "status": "not_found" if missing else "completed"}
 
 
 def chat(text, history=None, speaker="gio", voice_mode=False):
@@ -145,8 +149,7 @@ def chat(text, history=None, speaker="gio", voice_mode=False):
     Returns the v1 structured contract:
     {
       "response_text": str,
-      "status": "completed" | "not_found" | "out_of_scope" | "list" | "chat",
-      "tasks": [...],   # populated when status == "list"
+      "status": "completed" | "not_found" | "out_of_scope" | "chat",
     }
     Status is derived from the commands the code actually executed.
     """
@@ -173,16 +176,12 @@ def chat(text, history=None, speaker="gio", voice_mode=False):
 
     # Parse and execute commands — derive status from what actually ran
     status = "chat"
-    missing = []      # COMPLETE_TASK names the sheet didn't have
+    completed = []      # COMPLETE_TASK names
     lines = reply.split("\n")
     for line in lines:
         line = line.strip()
         if line.startswith("COMPLETE_TASK|"):
-            task_name = line.split("|")[1].strip()
-            ok = update_last_completed(task_name)
-            status = "completed" if ok else "not_found"
-            if not ok:
-                missing.append(task_name)
+            completed.append(line.split("|")[1].strip())
         elif line.startswith("TASK_NOT_FOUND|"):
             status = "not_found"
         elif line.startswith("OUT_OF_SCOPE|"):
@@ -198,17 +197,14 @@ def chat(text, history=None, speaker="gio", voice_mode=False):
     # Claude wrote "marked X as done" before the sheet was updated: never let
     # that stand when the update didn't happen (it would also sit in the
     # conversation history and make a later "mark X done" look like a repeat)
-    if missing:
-        clean_reply = (f"I couldn't find {', '.join(missing)} in the task library, "
-                       "so nothing was marked done.")
-        voice_text = None
+    if completed:
+        result = complete_tasks(completed)
+        status = result["status"]
+        if status == "not_found":
+            clean_reply, voice_text = result["response_text"], None
+        clean_reply = clean_reply or voice_text or result["response_text"]
+    if not clean_reply:      # Claude wrote the command and no sentence
+        clean_reply = voice_text or {"not_found": "I couldn't find that in the task library.",
+                                     "out_of_scope": "That's not something I track."}.get(status, llm.NO_ANSWER_TEXT)
 
-    # List detection for read queries
-    structured_tasks = []
-    if status == "chat":
-        t = text.lower()
-        if any(h in t for h in LIST_HINTS):
-            status = "list"
-            structured_tasks = _tasks_as_structured(_get_tab("task_library"))
-
-    return {"response_text": clean_reply, "voice_text": voice_text, "status": status, "tasks": structured_tasks}
+    return {"response_text": clean_reply, "voice_text": voice_text, "status": status}

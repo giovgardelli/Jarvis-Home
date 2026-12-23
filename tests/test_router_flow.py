@@ -3,19 +3,32 @@ import json
 import time
 import types
 import unittest
+from datetime import timedelta
 
-from helpers import fake_message
+from helpers import fake_message, install_stubs
 from router_under_test import get_router
+
+install_stubs()
+from jarvis_core.config import today  # noqa: E402
 
 LONG = " ".join(["word"] * 60)
 
 
-class FakeClaude:
-    """Answers routing / merge / shortening prompts; records which were made."""
+def day(n):
+    """The date n days from now, as agents send it."""
+    return (today() + timedelta(days=n)).isoformat()
 
-    def __init__(self, route=None, merge_text=None, fail=False):
+
+def tasks(*items):
+    """An agent's answer to an overview question."""
+    return {"response_text": "the same in writing", "status": "list", "tasks": list(items)}
+
+
+class FakeClaude:
+    """Answers routing / shortening prompts; records which were made."""
+
+    def __init__(self, route=None, fail=False):
         self.route = route or {"agent": "will_due", "intent": "x", "params": {}, "direct_response": None}
-        self.merge_text = merge_text
         self.fail = fail
         self.timer = None
         self.calls = []
@@ -26,9 +39,6 @@ class FakeClaude:
             raise RuntimeError("API down")
         self.requests.append(kwargs)
         prompt = kwargs["messages"][0]["content"]
-        if "Merge the following" in prompt:
-            self.calls.append("merge")
-            return fake_message(self.merge_text)
         if "Rewrite the following" in prompt:
             self.calls.append("shorten")
             return fake_message("SHORTENED")
@@ -118,15 +128,19 @@ class RouteFlow(RouteFlowBase):
         self.assertEqual(out["response_text"], "SHORTENED")
         self.assertEqual(fake.calls, ["route", "shorten"])
 
-    def test_multi_agent_is_parallel_with_one_merge_call(self):
-        fake = self.use(FakeClaude(merge_text="*Tasks*\n• Dentist\nVOICE|Call the dentist and change the filter."))
+    def test_an_overview_asks_in_parallel_and_needs_no_ai(self):
+        fake = self.use(FakeClaude())
+        self.agent_replies.update(will_due=tasks({"task": "Call dentist", "owner": "Gio", "due": day(-2)},
+                                                 {"task": "Sort photos", "owner": "Gio", "due": None}),
+                                  andy_mann=tasks({"task": "Change filter", "home": True, "due": day(1)}))
         start = time.time()
         out = self.r.route("what are my priorities", "gio")
         self.assertLess(time.time() - start, 0.35, "agents should be asked in parallel")
         self.assertEqual(sorted(self.dispatched), ["andy_mann", "will_due"])
-        self.assertEqual(out["response_text"], "Call the dentist and change the filter.")
-        self.assertTrue(out["full_response"].startswith("*Tasks*"))
-        self.assertEqual(fake.calls, ["merge"])
+        self.assertEqual(out["response_text"], "You have 3 things on the list. Overdue: Call dentist. "
+                                               "Tomorrow: Change filter. No rush: Sort photos.")
+        self.assertIn("*Next 7 days*\n• 🏠 Change filter — tomorrow\n", out["full_response"], "what \"text me that\" sends")
+        self.assertEqual(fake.calls, [])
 
     def test_text_me_and_hear_more(self):
         self.use(FakeClaude())
@@ -170,7 +184,7 @@ class StructuredOutputs(unittest.TestCase):
         from zoneinfo import ZoneInfo
         pt = ZoneInfo("America/Los_Angeles")
         set_calls = []
-        self.r.timer_manager = types.SimpleNamespace(set_alarm=lambda name, ts: set_calls.append((name, ts)) or "ok")
+        self.r.timer_manager = types.SimpleNamespace(set_alarm=lambda name, ts, change: set_calls.append((name, ts)) or "ok")
         fake = FakeClaude()
         fake.timer = {"action": "set_alarm", "name": None, "seconds": None, "alarm_time": "07:30"}
         self.r.client = types.SimpleNamespace(messages=fake)
@@ -178,7 +192,7 @@ class StructuredOutputs(unittest.TestCase):
         name, ts = set_calls[0]
         target = datetime.fromtimestamp(ts, pt)
         now = datetime.now(pt)
-        self.assertEqual((name, target.hour, target.minute), ("alarm", 7, 30))
+        self.assertEqual((name, target.hour, target.minute), ("", 7, 30))
         self.assertGreater(target, now)
         self.assertLess((target - now).total_seconds(), 24 * 3600 + 1)
         self.assertIn("output_config", fake.requests[0]["extra_body"])
@@ -208,17 +222,138 @@ class TelegramAndTaskHints(RouteFlowBase):
         self.assertIn("STRONG HINT", fake.requests[0]["messages"][0]["content"])
         self.assertIn("andy_mann", fake.requests[0]["messages"][0]["content"])
 
-    def test_structured_lists_are_combined_in_code(self):
+    def test_the_combined_list_names_the_other_persons_tasks(self):
+        self.use(FakeClaude())
+        self.agent_replies.update(
+            will_due=tasks({"task": "Call dentist", "owner": "Gio", "due": day(0)},
+                           {"task": "Book flights", "owner": "Kenz", "due": None}, {"task": "Plan trip", "owner": "Shared"}),
+            andy_mann=tasks({"task": "Water plants", "owner": "Home", "home": True, "due": day(0)}))
+        out = self.r.route("what are our priorities", "gio", voice_mode=False, channel="telegram")
+        self.assertEqual(out["response_text"], "📋 *Today*\n• Call dentist\n• 🏠 Water plants\n\n"
+                                               "*No date*\n• Book flights (Kenz)\n• Plan trip (shared)")
+
+    def test_an_empty_list_is_only_empty_for_the_time_asked_about(self):
+        self.use(FakeClaude())
+        self.agent_replies.update(will_due=tasks(), andy_mann=tasks())
+        for question, answer in (("what do I have today", "Nothing due today! 🎉"),
+                                 ("what do I have this week", "Nothing due this week! 🎉"),
+                                 ("what are my priorities", "Nothing on the list — you're all caught up! 🎉")):
+            out = self.r.route(question, "gio", voice_mode=False, channel="telegram")
+            self.assertEqual(out["response_text"], answer)
+
+    def test_an_agent_that_fails_is_mentioned(self):
+        """A list without its part would look complete."""
         fake = self.use(FakeClaude())
-        self.agent_replies["will_due"] = {"response_text": "prose", "status": "list", "voice_text": None,
-                                          "tasks": [{"task": "Call dentist", "priority": "High", "score": 1}]}
-        self.agent_replies["andy_mann"] = {"response_text": "prose", "status": "list", "voice_text": None,
-                                           "tasks": [{"task": "Change HVAC filter", "score": 2},
-                                                     {"task": "Old job", "status": "Done"}]}
+        self.agent_replies.update(will_due=tasks(*[{"task": f"Task {n}", "due": day(n)} for n in range(2, 7)]),
+                                  andy_mann={"response_text": "I couldn't reach Andy Mann.", "status": "error"})
+        out = self.r.route("what are my priorities", "gio")
+        self.assertTrue(out["response_text"].startswith("I couldn't get an answer from Andy Mann, so this may be "
+                                                        "incomplete. You have 5 things on the list."))
+        self.assertTrue(out["response_text"].endswith("There are a few more — want to hear them?"), "still a question")
+        self.assertIn("Andy Mann", out["full_response"])
         out = self.r.route("what are my priorities", "gio", voice_mode=False, channel="telegram")
+        self.assertTrue(out["response_text"].startswith("📋 *Next 7 days*\n• Task 2"))
+        self.assertTrue(out["response_text"].endswith("so this may be incomplete."))
+        self.agent_replies["will_due"] = {"response_text": "I couldn't reach Will Due.", "status": "error"}
+        out = self.r.route("what are my priorities", "gio")
         self.assertEqual(out["response_text"],
-                         "📋 *Your combined list:*\n\n• Call dentist _High_\n• Change HVAC filter 🏠")
-        self.assertEqual(fake.calls, [], "no LLM involved, so nothing can be invented")
+                         "I couldn't get an answer from Will Due or Andy Mann. Please try again in a moment.")
+        self.assertEqual(fake.calls, [])
+
+
+class LastAnswer(RouteFlowBase):
+    """ "Yes", "tell me more" and "text me that" after an answer that was only
+    partly read out."""
+
+    FULL = "• task 1\n• task 2\n• task 3\n• task 4\n• task 5"
+    SPOKEN = "Task one, two and three. There are a few more — want to hear them?"
+
+    def after(self, spoken):
+        return [{"role": "user", "content": "what are my tasks"}, {"role": "assistant", "content": spoken}]
+
+    def test_yes_continues_with_what_was_not_said(self):
+        fake = self.use(FakeClaude())
+        for reply in ("yes", "Yes, please.", "hear more"):
+            out = self.r.route(reply, "gio", history=self.after(self.SPOKEN), last_full=self.FULL)
+            self.assertEqual(out["response_text"], "SHORTENED", reply)
+            self.assertEqual(out["full_response"], self.FULL, '"text me that" still sends the list')
+            prompt = fake.requests[-1]["messages"][0]["content"]
+            self.assertIn("already heard", prompt)
+            self.assertIn(self.SPOKEN, prompt)
+
+    def test_yes_to_the_offer_to_text(self):
+        self.use(FakeClaude())
+        out = self.r.route("yes", "gio", history=self.after("Six items. Want me to text it to you?"), last_full=self.FULL)
+        self.assertEqual((out["response_text"], out["force_text"]), (self.FULL, True))
+
+    def test_yes_to_nothing_goes_to_claude(self):
+        fake = self.use(FakeClaude(route={"agent": "jarvis", "intent": "ok", "direct_response": "Very good."}))
+        out = self.r.route("yes", "gio", history=self.after("Added milk."), last_full="Added milk.")
+        self.assertEqual((out["response_text"], fake.calls), ("Very good.", ["route"]))
+
+    def test_tell_me_more_after_a_complete_answer_is_a_new_question(self):
+        fake = self.use(FakeClaude(route={"agent": "gemini_search", "intent": "More about the Lakers' win",
+                                          "direct_response": None}))
+        out = self.r.route("tell me more", "gio", history=self.after("The Lakers won."), last_full="The Lakers won.")
+        self.assertEqual(fake.calls, ["route"])
+        self.assertIn("More about the Lakers' win", out["response_text"], "not the same sentence again")
+
+    def test_follow_up_web_questions_carry_their_meaning(self):
+        self.use(FakeClaude(route={"agent": "gemini_search", "intent": "Tomorrow's weather in Seattle",
+                                   "direct_response": None}))
+        out = self.r.route("what about tomorrow", "gio", history=self.after("It's sunny in Seattle."))
+        self.assertEqual(out["response_text"], "WEB:what about tomorrow\n(They mean: Tomorrow's weather in Seattle)")
+
+    def test_a_direct_answer_can_be_texted(self):
+        self.use(FakeClaude(route={"agent": "jarvis", "intent": "x", "direct_response": "Kenz's aunt comes Friday."}))
+        self.assertEqual(self.r.route("when is Kenz's aunt coming", "gio")["full_response"], "Kenz's aunt comes Friday.")
+
+    def test_text_me_a_named_list_looks_it_up(self):
+        self.use(FakeClaude())
+        self.agent_replies["shawn_ping"] = {"response_text": "🛒 Milk, eggs", "voice_text": None}
+        out = self.r.route("text me the shopping list", "gio", last_full="It will be sunny.")
+        self.assertEqual((out["response_text"], out["force_text"]), ("🛒 Milk, eggs", True))
+        self.assertEqual(self.dispatch_kwargs["voice_mode"], False, "the written version")
+
+    def test_text_me_a_named_list_when_the_speaker_is_unknown(self):
+        self.use(FakeClaude())
+        self.agent_replies.update(will_due=tasks({"task": "Book flights", "owner": "Kenz", "due": day(0)}), andy_mann=tasks())
+        out = self.r.route("text me my to do list", None)
+        self.assertEqual((out["response_text"], out["force_text"]), ("Is that for Gio or Kenz?", False))
+        out = self.r.route("Kenz", None)
+        self.assertEqual((out["response_text"], out["force_text"], out["speaker"]),
+                         ("📋 *Today*\n• Book flights", True, "kenz"))
+
+    def test_send_it_to_someone(self):
+        self.use(FakeClaude())
+        for text in ("send it to Kenz", "text Kenz that"):
+            out = self.r.route(text, "gio", last_full="the list")
+            self.assertEqual((out["speaker"], out["force_text"]), ("kenz", True), text)
+        self.assertIsNone(self.r.route("text me that", "gio", last_full="the list")["speaker"])
+
+
+class SeparateChats(RouteFlowBase):
+    def test_a_question_is_answered_in_the_chat_it_was_asked_in(self):
+        self.r._pending_agent.clear()
+        self.use(FakeClaude(route={"agent": "jarvis", "intent": "x", "direct_response": "Hello."}))
+        self.agent_replies["ray_mote"] = {"response_text": "Upstairs or downstairs?", "voice_text": None,
+                                          "status": "question", "answers": ["upstairs", "downstairs"]}
+        gio = dict(speaker="gio", voice_mode=False, channel="telegram", chat_id=1)
+        kenz = dict(speaker="kenz", voice_mode=False, channel="telegram", chat_id=2)
+        self.r.route("turn on the heat", **gio)
+        self.r.route("the vacuum is upstairs", **kenz)
+        self.assertEqual(self.dispatched, ["ray_mote"], "Kenz's message doesn't answer Gio's question")
+        self.agent_replies.clear()
+        self.r.route("upstairs", **gio)
+        self.assertEqual(self.dispatched, ["ray_mote", "ray_mote"])
+
+
+class TheTime(RouteFlowBase):
+    def test_needs_no_claude_and_works_on_telegram(self):
+        self.use(FakeClaude(fail=True))
+        for channel in ("voice", "telegram"):
+            out = self.r.route("what time is it?", "gio", voice_mode=channel == "voice", channel=channel)
+            self.assertRegex(out["response_text"], r"^It's \d+:\d\d [AP]M\.$")
 
 
 class OwnerQuestions(RouteFlowBase):
@@ -253,7 +388,7 @@ class OwnerQuestions(RouteFlowBase):
         self.assertIn("shared", self.dispatch_intents[0])
 
     def test_priorities_ask_too(self):
-        self.use(FakeClaude(merge_text="merged\nVOICE|spoken"))
+        self.use(FakeClaude())
         self.assertEqual(self.r.route("what are my priorities", None)["response_text"], "Is that for Gio or Kenz?")
         self.r.route("Gio", None)
         self.assertEqual(sorted(self.dispatched), ["andy_mann", "will_due"])
@@ -322,7 +457,7 @@ class SensitivityTiers(RouteFlowBase):
         self.assertTrue(out["response_text"].startswith("WEB:"))
 
     def test_priorities_take_the_strictest_tier(self):
-        self.use(FakeClaude(merge_text="m\nVOICE|v"))
+        self.use(FakeClaude())
         out = self.r.route("what are my priorities for Gio", None, voice_status="uncertain")
         self.assertEqual(out.get("gate"), "repeat", "includes the personal to-do list")
 
@@ -339,10 +474,10 @@ class PartialInstalls(RouteFlowBase):
         registry.AGENTS[:] = [a for a in saved if a["id"] != "andy_mann"]
         try:
             self.use(FakeClaude())
-            self.agent_replies["will_due"] = {"response_text": "Call dentist.", "voice_text": "Call the dentist."}
+            self.agent_replies["will_due"] = tasks({"task": "Call dentist", "due": day(0)})
             out = self.r.route("what are my priorities", "gio")
             self.assertEqual(self.dispatched, ["will_due"])
-            self.assertEqual(out["response_text"], "Call the dentist.")
+            self.assertEqual(out["response_text"], "You have 1 thing on the list. Today: Call dentist.")
         finally:
             registry.AGENTS[:] = saved
 

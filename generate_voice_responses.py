@@ -1,9 +1,9 @@
 """
 generate_voice_responses.py — Generate pre-recorded voice responses
 Run once on the Pi to create the audio clips (needs the voice loop's venv,
-which has elevenlabs, and ELEVENLABS_API_KEY from ~/.jarvis_env):
-  cd ~/jarvis-home && set -a && source ~/.jarvis_env && set +a && \
-    jarvis-env/bin/python generate_voice_responses.py
+which has elevenlabs, and ELEVENLABS_API_KEY from ~/.jarvis_env). From the
+repo root:
+  set -a && source ~/.jarvis_env && set +a && ~/jarvis-env/bin/python generate_voice_responses.py
 """
 import os
 from elevenlabs import ElevenLabs

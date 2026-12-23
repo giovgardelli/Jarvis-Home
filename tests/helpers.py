@@ -6,14 +6,24 @@ on the Pi with the real dependencies installed, or in a bare container.
 install_stubs() adds minimal stand-ins ONLY for libraries that aren't
 importable, so on the Pi the real modules are used.
 """
+import atexit
 import importlib.util
 import os
+import shutil
 import sys
+import tempfile
 import types
 from contextlib import contextmanager
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENTS = os.path.join(REPO, "agents")
+
+# On the Pi the tests run beside the household's own files (memory, timers, logs).
+# Whatever Jarvis would write goes to a folder of the tests' own instead. (Set
+# here, before any test imports jarvis_core.config, which reads it once.)
+os.environ["JARVIS_HOME"] = tempfile.mkdtemp(prefix="jarvis-tests-")
+os.environ.pop("JARVIS_STATE_DB", None)
+atexit.register(shutil.rmtree, os.environ["JARVIS_HOME"], ignore_errors=True)
 
 
 def _missing(name):
@@ -87,9 +97,6 @@ def install_stubs():
 
     if _missing("dotenv"):
         _module("dotenv", load_dotenv=lambda *a, **k: None)
-
-    if _missing("yaml"):
-        _module("yaml", safe_load=lambda f: {})
 
     if _missing("google.genai"):
         google = sys.modules.get("google") or _module("google")
@@ -186,3 +193,48 @@ def load_file(path, name):
 def fake_message(text):
     """Shape of an Anthropic Messages API response with one text block."""
     return types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text=text)])
+
+
+class FakeSheet:
+    """The few gspread worksheet calls the agents use, on a list of rows."""
+
+    def __init__(self, headers, rows):
+        self.headers, self.rows, self.writes = list(headers), [list(r) for r in rows], 0
+        self.col_count = len(headers)       # no spare columns
+
+    def add_cols(self, n):
+        self.col_count += n
+
+    def get_all_records(self):
+        return [dict(zip(self.headers, r)) for r in self.rows]
+
+    def get_all_values(self):
+        width = max(map(len, [self.headers, *self.rows]))
+        return [[str(v) for v in r] + [""] * (width - len(r)) for r in [self.headers, *self.rows]]
+
+    def row_values(self, row):
+        return self.get_all_values()[row - 1]
+
+    def append_row(self, row):
+        self.append_rows([row])
+
+    def append_rows(self, rows):
+        self.writes += 1
+        self.rows += [list(r) for r in rows]
+
+    def update_cell(self, row, col, value):
+        self.writes += 1
+        assert col <= self.col_count, "Google refuses a cell outside the sheet"
+        cells = self.headers if row == 1 else self.rows[row - 2]
+        cells += [""] * (col - len(cells))
+        cells[col - 1] = value
+
+    def delete_rows(self, first, last=None):
+        self.writes += 1
+        del self.rows[first - 2:(last or first) - 1]
+
+    def update(self, range_name, values):
+        self.writes += 1
+        assert range_name == f"A2:A{len(self.rows) + 1}", "renumbers exactly the rows that are left"
+        for row, (value,) in zip(self.rows, values):
+            row[0] = value

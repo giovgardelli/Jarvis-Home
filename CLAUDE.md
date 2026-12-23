@@ -19,7 +19,16 @@ See README.md for the architecture and docs/ for guides.
   and refusals). Don't write model IDs in `.py` files other than `llm.py`:
   the model check scans the code for them.
 - Agents start via `agents/<name>/pi_run.py`, which puts the repo root on
-  `sys.path`; shared code is imported as `jarvis_core.*`.
+  `sys.path`; shared code is imported as `jarvis_core.*`: sending to Telegram
+  and checking the shared secret (`service.py`; it splits long messages and
+  keeps tokens out of the logs), Google Calendar (`flight_calendar.py`).
+- A rule that acts on words without asking Claude must check
+  `questions.is_question()` first: "did you stop the music?" isn't "stop".
+- Task lists, their wording and "2 done" are written in code by
+  `jarvis_core/task_list.py`. In Jarvis's chat the only numbers are the morning
+  brief's; in an agent's own chat a number means the list that person last saw.
+- An agent that couldn't do something returns `status: "error"` and says so;
+  it never reports a change the sheet, Nest or Telegram didn't accept.
 - Runtime paths come from `jarvis_core/config.py` (`JARVIS_HOME`, default ~).
 - Docs live in `README.md`, `docs/` and each `agents/<name>/README.md` — keep
   them in step with behaviour changes.
@@ -33,11 +42,18 @@ See README.md for the architecture and docs/ for guides.
 - Local experiments (docs/going-local.md): the routing classifier and Moonshine
   speech-to-text run in shadow mode first; `python3 -m jarvis_core.shadow_report`
   decides when to switch.
+- Files that keep request text (`routing_log.csv` and the two comparison logs)
+  must skip anything `memory.is_secret()` recognises as a password or a code.
 - Household memory (`jarvis_core/memory.py`, docs/household-memory.md): learned
   nightly at 3:30am from an inbox that is then deleted; secrets are filtered in
   code. The background voice guess only files facts — it must never gate or
   change an answer.
 - `~/.jarvis_env` lines that a script writes use `export VAR=...`, so they
-  reach a service whether it loads the file with `set -a` or plain `source`.
+  reach a service whether it loads the file with `set -a` or plain `source`;
+  docs show them that way too. The agents' `.env` files are read by systemd: no
+  `export`, no comment after a value.
 - Music (`music_player.py`, docs/music.md) plays through the `jarvis` ALSA
   mixing device set up by `deploy/setup_music.sh`; Jarvis's own sounds duck it.
+- An alarm rings (`timer_manager._ring`) until `stop_ringing()`. The voice loop
+  calls `hush()` at the wake word and `unhush()` after the exchange: anything
+  that plays sound in between would drown out the request.

@@ -35,7 +35,7 @@ class Report(unittest.TestCase):
         write(self.paths["router"], ["timestamp", "text", "predicted", "confidence", "similarity", "claude_agent"], rows)
         s = sr.classifier_summary(self.paths["router"], 0.5)
         self.assertEqual(s["recommended"]["confidence"], 0.8)
-        self.assertIn("READY: set ROUTER_CLASSIFIER=on and ROUTER_CLASSIFIER_MIN_CONFIDENCE=0.8", self.run_report())
+        self.assertIn("READY: put export ROUTER_CLASSIFIER=on and export ROUTER_CLASSIFIER_MIN_CONFIDENCE=0.8", self.run_report())
 
     def test_classifier_not_ready_with_little_data(self):
         write(self.paths["router"], ["timestamp", "text", "predicted", "confidence", "similarity", "claude_agent"],
@@ -47,7 +47,7 @@ class Report(unittest.TestCase):
                   "deepgram_decision", "local_decision", "error"]
         good = [["t", "add eggs to the list", "add eggs to the list", "0.6", "0.4", "shawn_ping", "shawn_ping", ""]] * 35
         write(self.paths["stt"], header, good)
-        self.assertIn("READY: set LOCAL_STT=on", self.run_report())
+        self.assertIn("READY: put export LOCAL_STT=on", self.run_report())
         slow = [["t", "add eggs", "add eggs", "0.4", "0.9", "shawn_ping", "shawn_ping", ""]] * 35
         write(self.paths["stt"], header, slow)
         self.assertIn("slower than Deepgram", self.run_report())

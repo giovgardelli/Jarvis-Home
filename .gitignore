@@ -21,8 +21,13 @@ brief_*.txt
 timers.json
 timers.json.tmp
 routing_log.csv*
+router_shadow.csv*
+stt_shadow.csv*
 alert_state.json
+music.json*
+.jarvis-mpv.sock
 *.db
+*.db-journal
 *.log
 *.wav
 

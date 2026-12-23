@@ -4,9 +4,6 @@ pi_run.py — single-process entrypoint for running Miles Ahead on the Pi.
 Starts the Telegram long-poller (no webhook or open port needed) and serves the
 /jarvis endpoint for the Pi voice router on a localhost port. The daily price
 check (6am) starts when main is imported.
-
-Note: playwright / browserbase in requirements.txt are unused — the price
-source (scraper.py) is SerpApi over HTTP. Those deps can be removed.
 """
 import os
 import sys

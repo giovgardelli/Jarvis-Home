@@ -1,8 +1,7 @@
 """
 Generate the short "on it" chimes the voice assistant plays while it works.
 
-Writes to ~/acks/ (where jarvis-pi.py looks). For Telegram voice-note replies
-(TTS_ENABLED) also copy them to agents/jarvis/acks/. Usage, from the repo root:
+Writes to ~/acks/ (where jarvis-pi.py looks). Usage, from the repo root:
   set -a && source ~/.jarvis_env && set +a && ~/jarvis-env/bin/python agents/jarvis/generate_acks.py
 """
 import os

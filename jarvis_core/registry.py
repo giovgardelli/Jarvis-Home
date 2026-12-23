@@ -4,10 +4,11 @@ The agent registry — one file (<repo>/registry.json) for every process.
 Each entry: id, display_name, routing_hint (one line the router's prompt
 uses), access (who may use it by voice: "public", "household" or
 "personal" — see router "Sensitivity tiers"), needs_speaker (optional: the
-agent must know who is asking — e.g. "my to-do list"), endpoint, capabilities, example_phrases,
-notify_targets. Adding an
-agent means adding an entry here; the router builds its prompt and its list
-of allowed agents from it.
+agent must know who is asking — e.g. "my to-do list"), endpoint,
+example_phrases (also what the local routing classifier learns from).
+bot_username and capabilities are notes for people. Adding an agent means
+adding an entry here; the router builds its prompt and its list of allowed
+agents from it.
 """
 import json
 import os

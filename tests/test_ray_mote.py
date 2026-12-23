@@ -167,6 +167,67 @@ class RayMote(unittest.TestCase):
         self.assertEqual(out["status"], "unsupported")
         self.assertEqual(self.nest.calls, [])
 
+    def test_every_floor_is_not_a_schedule(self):
+        self.say("set every floor to 70")
+        self.assertEqual(self.nest.calls, [("heat", "Upstairs", 70), ("heat", "Downstairs", 70)])
+        self.assertEqual(self.say("set it to 70 every day")["status"], "unsupported")
+        self.assertEqual(self.say("set upstairs to 72 and downstairs to 69 at 7pm")["status"], "unsupported")
+        self.assertEqual(len(self.nest.calls), 2, "a schedule for one part is a schedule for all of it")
+
+    def test_a_request_per_floor(self):
+        up, down = "Upstairs", "Downstairs"
+        for text, calls in [
+                ("set upstairs to 72 and downstairs to 69", [("heat", up, 72), ("heat", down, 69)]),
+                ("set upstairs to 70, downstairs to 68 please", [("heat", up, 70), ("heat", down, 68)]),
+                ("set it to 72 upstairs and 69 downstairs", [("heat", up, 72), ("heat", down, 69)]),
+                ("make upstairs 72 but keep downstairs at 69", [("heat", up, 72), ("heat", down, 69)]),
+                ("make upstairs warmer and downstairs cooler", [("heat", up, 71), ("heat", down, 68)]),
+                ("set both to 70 and downstairs to 68", [("heat", up, 70), ("heat", down, 70), ("heat", down, 68)]),
+                # the same for both
+                ("set upstairs and downstairs to 70", [("heat", up, 70), ("heat", down, 70)]),
+                ("turn on the heat upstairs and downstairs", [("mode", up, "HEAT"), ("mode", down, "HEAT")]),
+                # one floor, two steps
+                ("turn the heat on upstairs and set it to 70", [("mode", up, "HEAT"), ("heat", up, 70)])]:
+            self.nest.calls.clear()
+            self.say(text)
+            self.assertEqual(self.nest.calls, calls, text)
+        self.assertEqual(self.say("set upstairs to 72 and downstairs to 69")["response_text"],
+                         "Upstairs is set to 72. Downstairs is set to 69.")
+
+    def test_a_request_per_floor_outside_the_limits_asks_once(self):
+        out = self.say("set upstairs to 80 and downstairs to 70")
+        self.assertEqual(out["response_text"],
+                         "I can only set between 68 and 75. Set upstairs to 75 and downstairs to 70?")
+        self.assertEqual(self.nest.calls, [])
+        self.say("yes")
+        self.assertEqual(self.nest.calls, [("heat", "Upstairs", 75), ("heat", "Downstairs", 70)])
+
+    def test_the_floor_that_failed_is_named(self):
+        def fail(device, f):
+            if device["label"] == "Downstairs":
+                raise self.nest.NestError("Nest didn't accept that change.")
+        self.nest.set_heat = fail
+        self.assertEqual(self.say("set upstairs to 72 and downstairs to 69")["response_text"],
+                         "Upstairs is set to 72. Downstairs: Nest didn't accept that change.")
+
+    def test_a_question_never_changes_anything(self):
+        for text in ("is upstairs at 70?", "is it too cold upstairs", "did you turn off the heat upstairs",
+                     "why is upstairs at 72", "is upstairs at 70 and downstairs at 68", "tell me if upstairs is at 70",
+                     "hey, was the heat upstairs set to 72"):
+            out = self.say(text)
+            self.assertEqual((out["status"], self.nest.calls), ("status", []), text)
+        for text in ("can you set upstairs to 70?", "why don't you set upstairs to 70", "see if you can get upstairs to 70",
+                     "is it possible to set upstairs to 70"):
+            self.nest.calls.clear()
+            self.say(text)
+            self.assertEqual(self.nest.calls, [("heat", "Upstairs", 70)], text)
+
+    def test_a_set_point_nest_left_out(self):
+        self.nest.devices[0]["heat_f"] = None
+        self.nest.devices[1].update(mode="HEATCOOL", ambient_f=None)
+        self.assertEqual(self.say("what's the thermostat set to")["response_text"],
+                         "Upstairs is 67 degrees. Downstairs didn't report its temperature.")
+
     def test_unusual_phrasing_goes_to_claude_and_limits_still_apply(self):
         calls = []
 
@@ -189,6 +250,21 @@ class RayMote(unittest.TestCase):
         finally:
             del os.environ["NEST_ZONES"]
         self.assertEqual(self.nest.calls, [("heat", "Living Room", 70)])
+
+
+class NestCalls(unittest.TestCase):
+    def test_a_failed_read_is_not_called_a_refused_change(self):
+        install_stubs()
+        nest = load_file(os.path.join(PATH, "nest.py"), "ray_mote_nest_under_test")
+        nest._token = lambda: "t"
+        saved = getattr(nest.requests, "request", None)
+        nest.requests.request = lambda *a, **k: types.SimpleNamespace(status_code=500, text="oops")
+        try:
+            for method, said in (("GET", "couldn't read the thermostats"), ("POST", "didn't accept that change")):
+                with self.assertRaisesRegex(nest.NestError, said):
+                    nest._call(method, "enterprises/p/devices")
+        finally:
+            nest.requests.request = saved
 
 
 class RouterPassesTheAnswerBack(unittest.TestCase):
@@ -218,6 +294,12 @@ class RouterPassesTheAnswerBack(unittest.TestCase):
         out = self.r.route("downstairs please", None)
         self.assertEqual(self.sent, [("ray_mote", "set it to 72"), ("ray_mote", "downstairs please")])
         self.assertEqual(out["response_text"], "Downstairs is set to 72.")
+
+    def test_any_number_can_be_the_answer(self):
+        for text, back in (("$120", True), ("it was 99 dollars", True), ("never mind", False),
+                           ("remind me in 5 minutes to call the plumber", False)):
+            self.r._pending_agent["voice"] = {"agent": "miles_ahead", "answers": ["<number>"], "expires": 1e12}
+            self.assertEqual(self.r._agent_answer(text, "voice"), "miles_ahead" if back else None, text)
 
     def test_anything_else_is_a_new_request(self):
         self.r._route_with_haiku = lambda *a, **k: ("jarvis", "chat", "Certainly.", "haiku")

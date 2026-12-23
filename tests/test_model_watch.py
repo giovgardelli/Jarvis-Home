@@ -4,6 +4,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from helpers import AGENTS, install_stubs, isolated_modules
 
@@ -34,6 +35,12 @@ class ModelWatch(unittest.TestCase):
     def tearDown(self):
         sys.modules["google.genai"].Client = self._genai_client
         self.ctx.__exit__(None, None, None)
+
+    def test_a_model_chosen_in_the_settings_is_the_one_checked(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_MODEL": "claude-haiku-4-5", "GEMINI_MODEL": "gemini-9-pro"}):
+            in_use = self.mw.find_models_in_use()
+        self.assertEqual((in_use["Anthropic (Claude)"], in_use["Google (Gemini)"]),
+                         (["claude-haiku-4-5"], ["gemini-9-pro"]))
 
     def test_finds_models_actually_used(self):
         in_use = self.mw.find_models_in_use()

@@ -14,8 +14,10 @@ Controls the Nest thermostats by voice (through Jarvis) and on Telegram.
 - **Which thermostat:** say its name as the Nest app shows it (the examples
   here use "upstairs" and "downstairs"), or "both" / "all". With more than one
   and none named, Ray asks ("Upstairs or downstairs?") and the next thing you
-  say answers it, without "Hey Jarvis". Questions ("what's it set to?") cover
-  every thermostat. One thermostat? Ray never asks.
+  say answers it, without "Hey Jarvis". "Set upstairs to 72 and downstairs to
+  69" does each. Questions ("what's it set to?") cover every thermostat, and
+  never change anything: "is upstairs at 70?" is answered with what it's set
+  to. One thermostat? Ray never asks.
 - **Warmer / cooler** moves the set point by 2°F ("a bit": 1°F, "by 3": 3°F).
 - **Eco mode** is switched off before setting a temperature, since Nest
   ignores set points in eco mode. A system switched **off** is left off: say

@@ -17,6 +17,7 @@ per registry.json.
 """
 import os
 import sys
+import threading
 
 # Shared code lives in <repo>/jarvis_core — make the repo root importable
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -28,7 +29,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from main import app, handle_telegram_update, run_morning_briefing, check_google_auth, TELEGRAM_TOKEN
 from model_watch import maybe_run_model_watch
-from jarvis_core import memory
+from jarvis_core import memory, router
 
 DEFAULT_PORT = 5006  # jarvis (central)
 PT = pytz.timezone(TIMEZONE)
@@ -62,5 +63,7 @@ if __name__ == "__main__":
     else:
         print("[pi_run] No TELEGRAM_BOT_TOKEN set — polling disabled.", flush=True)
     _start_scheduler()
+    # Train the routing classifier now rather than on the first message
+    threading.Thread(target=router.warm_up, daemon=True).start()
     port = int(os.environ.get("PORT", DEFAULT_PORT))
     app.run(host="127.0.0.1", port=port, threaded=True)

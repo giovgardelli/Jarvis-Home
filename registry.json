@@ -12,21 +12,15 @@
         "property information and profile",
         "warranties and appliance records",
         "contractor contacts and history",
-        "weather alerts and air quality",
-        "seasonal checklists",
-        "repair job logs"
+        "weather alerts and air quality"
       ],
       "example_phrases": [
         "remind me to service the HVAC",
         "when is the furnace filter due",
         "add a warranty for the dishwasher",
         "who's our plumber",
-        "what's the weather looking like"
-      ],
-      "notify_targets": {
-        "gio": "GIO_CHAT_ID",
-        "kenz": "KENZ_CHAT_ID"
-      }
+        "what maintenance is overdue"
+      ]
     },
     {
       "id": "drew_parture",
@@ -39,20 +33,14 @@
         "flight tracking and status",
         "travel schedule from Google Calendar",
         "departure and arrival alerts",
-        "flight delay monitoring",
-        "Uber ride booking deep links"
+        "flight delay monitoring"
       ],
       "example_phrases": [
         "what time is my flight",
         "any delays today",
-        "book me an Uber to the airport",
         "when does Kenz land",
         "what flights do I have this week"
-      ],
-      "notify_targets": {
-        "gio": "GIO_CHAT_ID",
-        "kenz": "KENZ_CHAT_ID"
-      }
+      ]
     },
     {
       "id": "shawn_ping",
@@ -73,11 +61,7 @@
         "remove item 3",
         "we need eggs and butter",
         "clear the shopping list"
-      ],
-      "notify_targets": {
-        "gio": "GIO_CHAT_ID",
-        "kenz": "KENZ_CHAT_ID"
-      }
+      ]
     },
     {
       "id": "will_due",
@@ -89,9 +73,9 @@
       "bot_username": "@WillDueBot",
       "capabilities": [
         "shared to-do list for Gio, Kenz, or both",
-        "add tasks with priority and owner",
-        "complete or remove tasks",
-        "view tasks filtered by owner or priority",
+        "add tasks with an owner and a due date",
+        "complete, move or remove tasks",
+        "view tasks by owner and by when they're due",
         "track who added what and when"
       ],
       "example_phrases": [
@@ -100,16 +84,12 @@
         "mark task 2 as done",
         "add a shared task to plan the trip",
         "what's on Kenz's list"
-      ],
-      "notify_targets": {
-        "gio": "GIO_CHAT_ID",
-        "kenz": "KENZ_CHAT_ID"
-      }
+      ]
     },
     {
       "id": "miles_ahead",
       "display_name": "Miles Ahead",
-      "routing_hint": "Southwest price tracking, flight prices",
+      "routing_hint": "Southwest price tracking, flight prices, what was paid for a flight or that it was rebooked",
       "access": "personal",
       "endpoint": "http://127.0.0.1:5005/jarvis",
       "bot_username": "@MilesAheadBot",
@@ -117,19 +97,18 @@
         "Southwest Airlines flight price tracking",
         "monitor price drops on booked flights",
         "alert when cheaper fares are found",
+        "keep the new price once you've rebooked a flight (it can't book or rebook)",
         "pause or resume monitoring specific flights",
         "list monitored flights"
       ],
       "example_phrases": [
         "check my Southwest prices",
         "any price drops on my flights",
+        "I rebooked the Denver flight at $120",
         "pause monitoring WN1234",
         "list my tracked flights",
         "is there a cheaper fare to SF"
-      ],
-      "notify_targets": {
-        "gio": "GIO_CHAT_ID"
-      }
+      ]
     },
     {
       "id": "ray_mote",
@@ -152,8 +131,7 @@
         "turn on the heat",
         "what's the thermostat set to",
         "put the house in eco mode"
-      ],
-      "notify_targets": {}
+      ]
     }
   ]
 }

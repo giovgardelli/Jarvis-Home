@@ -1,6 +1,7 @@
 import os
+import re
 import anthropic
-from sheets import get_shopping_list, add_item, remove_items, remove_item_by_name, get_similar_items
+from sheets import get_shopping_list, add_items, remove_items, get_similar_items
 
 client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 
@@ -28,6 +29,8 @@ RULES:
 - If asked to remove something not on the list, say so kindly
 - You handle a SHARED list between a couple — be friendly to both"""
 
+LONG_LIST = 7     # reaching this many items brings up the whole list
+
 # Queries that mean "show me the list" (used to set status="list")
 LIST_HINTS = ["list", "shopping", "what's on", "whats on", "what do we have",
               "what do i have", "show me", "groceries"]
@@ -35,15 +38,25 @@ LIST_HINTS = ["list", "shopping", "what's on", "whats on", "what do we have",
 
 from jarvis_core.voice import VOICE_INSTRUCTION, split_voice  # noqa: E402
 from jarvis_core import llm
+from jarvis_core.config import today
+
+# The list each person was last shown in this bot's own chat, and when: "3"
+# means the third one they saw, whatever the other has taken off since
+shown = {}
 
 
-def format_list(items):
-    if not items:
+def format_list(names, numbered=True):
+    """The list as people see it. Numbered by place, not by the sheet's "#"
+    cell, which is blank for an item typed in on a phone. Without numbers in
+    Jarvis's chat: there they are the morning brief's."""
+    if not names:
         return "🛒 Your shopping list is empty!"
-    lines = ["🛒 *Shopping List:*\n"]
-    for item in items:
-        lines.append(f"{item['#']}. {item['Item']}")
-    return "\n".join(lines)
+    return "🛒 *Shopping List:*\n\n" + "\n".join(
+        f"{n}. {name}" if numbered else f"• {name}" for n, name in enumerate(names, start=1))
+
+
+def _names():
+    return [str(i["Item"]).strip() for i in get_shopping_list()]
 
 
 def parse_number_message(text):
@@ -61,45 +74,57 @@ def parse_number_message(text):
         return None
 
 
-def _items_as_structured(items):
-    """Convert shopping list rows into the contract's item shape."""
-    return [{"position": i.get("#"), "item": i.get("Item")} for i in items]
+def _read_commands(lines):
+    """(items to add, numbers to remove, names to remove, the reply without
+    the command lines)."""
+    add, numbers, names, kept = [], [], [], []
+    for line in lines:
+        command, _, rest = line.strip().partition("|")
+        rest = rest.strip()
+        if command == "ADD_ITEM":
+            add += [rest] if rest else []
+        elif command == "REMOVE_NUMBERS":
+            numbers += [int(n) for n in re.findall(r"\d+", re.match(r"[\d\s,#]*", rest).group())]
+        elif command == "REMOVE_ITEM":
+            names += [rest] if rest else []
+        else:
+            kept.append(line)
+    return add, numbers, names, "\n".join(kept).strip()
 
 
-def _strip_commands(lines):
-    return "\n".join([
-        l for l in lines
-        if not l.strip().startswith("ADD_ITEM|")
-        and not l.strip().startswith("REMOVE_NUMBERS|")
-        and not l.strip().startswith("REMOVE_ITEM|")
-    ]).strip()
+def _join(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def process_message(text, sender_name, voice_mode=False, chat_id=None, history=None):
+def process_message(text, sender_name, voice_mode=False, history=None, own_chat=False):
     """
     Returns the v1 structured contract:
     {
-      "response_text": str,
-      "status": "added" | "removed" | "list" | "chat",
-      "items": [ {"position": int, "item": str} ]   # only for status="list"
+      "response_text": str,    # by voice: what "text me that" sends
+      "voice_text": str|None,  # what is spoken
+      "status": "added" | "removed" | "not_found" | "list" | "chat"
     }
     Status is derived from the commands the code actually executed.
+    own_chat: this bot's own Telegram chat, where lists are numbered.
     """
-    items = get_shopping_list()
+    current = _names()
+    day, seen = shown.get(sender_name, (None, [])) if own_chat else (None, [])
+    seen = seen if day == today() else current      # number n is seen[n - 1]
 
     # Fast path: bare numbers remove by position
     numbers = parse_number_message(text)
-    if numbers and all(1 <= n <= len(items) for n in numbers):
-        removed_items = [i["Item"] for i in items if i["#"] in numbers]
-        count = remove_items(numbers)
-        if count == 1:
-            msg = f"✅ Removed *{removed_items[0]}*!"
-        else:
-            names = ", ".join(f"*{n}*" for n in removed_items)
-            msg = f"✅ Removed {names}!"
-        return {"response_text": msg, "status": "removed", "items": []}
+    if numbers and all(1 <= n <= len(seen) for n in numbers):
+        wanted = list(dict.fromkeys(seen[n - 1] for n in numbers))
+        removed = remove_items(wanted)
+        gone = [w for w in wanted if w.lower() not in {r.lower() for r in removed}]
+        parts = [f"✅ Removed {', '.join(f'*{n}*' for n in removed)}!"] if removed else []
+        parts += [f"{_join(gone)} {'was' if len(gone) == 1 else 'were'} already off the list."] if gone else []
+        return {"response_text": " ".join(parts), "status": "removed" if removed else "not_found"}
 
-    list_context = format_list(items)
+    list_context = format_list(current)
+    if seen != current:
+        list_context += ("\n\nIt has changed since they last saw it. Numbers in the message mean the list they saw:\n"
+                         + "\n".join(f"{n}. {name}" for n, name in enumerate(seen, start=1)))
 
     response = client.messages.create(
         model=os.environ.get("ANTHROPIC_MODEL") or llm.MODEL,
@@ -117,65 +142,55 @@ def process_message(text, sender_name, voice_mode=False, chat_id=None, history=N
     )
 
     reply, voice_text = split_voice(llm.text(response))
-    lines = reply.split("\n")
+    add, numbers, names, result = _read_commands(reply.split("\n"))
 
-    # Parse and execute commands — derive status from what actually ran
-    status = "chat"
-    duplicate_warning = ""
-    for line in lines:
-        line = line.strip()
-        if line.startswith("ADD_ITEM|"):
-            new_item = line.split("|")[1]
-            similar = get_similar_items(new_item, items)
-            add_item(new_item, sender_name)
-            status = "added"
+    # Execute the commands — derive status from what actually ran
+    status, removed = "chat", []
+    if numbers or names:
+        # Checked against the list Claude was given, before anything moves
+        missing = [str(n) for n in dict.fromkeys(numbers) if not 1 <= n <= len(seen)]
+        names += [seen[n - 1] for n in numbers if 1 <= n <= len(seen)]
+        missing += [n for n in names if n.lower() not in {c.lower() for c in current}]
+        removed = remove_items(names)
+        status = "removed" if removed else "not_found"
+        if missing or not removed:
+            # Claude wrote "Removed the butter" before the list was checked
+            result = ((f"Removed {_join(removed)}. " if removed else "")
+                      + f"I couldn't find {_join(missing) if missing else 'that'} on the list.")
+            voice_text = None
 
-            # 7-item threshold (unchanged behavior)
-            current_list = get_shopping_list()
-            if len(current_list) == 7:
-                item_names = [r["Item"] for r in current_list]
-                if voice_mode:
-                    offer = " That's 7 items now. Want me to text you the list?"
-                    return {
-                        "response_text": _strip_commands(lines) + offer,
-                        "voice_text": (voice_text + offer) if voice_text else None,
-                        "status": "added",
-                        "items": []
-                    }
-                else:
-                    if chat_id:
-                        from main import send_telegram
-                        formatted = "\n".join(f"{i+1}. {itm}" for i, itm in enumerate(item_names))
-                        send_telegram(chat_id, f"📋 Your shopping list just hit 7 items:\n\n{formatted}")
+    if not result:           # Claude wrote the commands and no sentence
+        did = [f"{verb} {_join(what)}." for verb, what in (("Removed", removed), ("Added", add)) if what]
+        result = voice_text or " ".join(did) or llm.NO_ANSWER_TEXT
 
-            # Duplicate warning (deduped — was accidentally doubled in old code)
-            if similar:
-                similar_names = ", ".join(f"*{s['Item']}*" for s in similar)
-                duplicate_warning = f"\n\n⚠️ Heads up — similar item(s) already on the list: {similar_names}. Same thing?"
+    offer = ""        # spoken only; "yes" then texts the list
+    if add:
+        before = get_shopping_list()
+        similar = list(dict.fromkeys(str(s["Item"]) for new in add for s in get_similar_items(new, before)))
+        add_items(add, sender_name)
+        status = "added"
+        if similar:
+            if voice_text:
+                voice_text += f" By the way, {_join(similar)} {'was' if len(similar) == 1 else 'were'} already on the list."
+            result += ("\n\n⚠️ Heads up — similar item(s) already on the list: "
+                       f"{', '.join(f'*{s}*' for s in similar)}. Same thing?")
+        now = len(get_shopping_list())
+        if len(before) < LONG_LIST <= now:
+            offer = f" That's {now} items now. Want me to text you the list?"
 
-        elif line.startswith("REMOVE_NUMBERS|"):
-            nums = [int(n) for n in line.split("|")[1].split(",")]
-            remove_items(nums)
-            status = "removed"
-        elif line.startswith("REMOVE_ITEM|"):
-            remove_item_by_name(line.split("|")[1])
-            status = "removed"
+    current = _names()
+    if status == "chat" and any(h in text.lower().replace("’", "'") for h in LIST_HINTS):
+        status = "list"
+        if len(current) >= 5:
+            offer = " Want me to text it to you?"
 
-    result = _strip_commands(lines)
-    if duplicate_warning:
-        result += duplicate_warning
+    if own_chat and (status == "list" or offer):
+        shown[sender_name] = (today(), current)
+    if offer and voice_mode:
+        # response_text is what a "yes" sends: the list itself, not this sentence
+        voice_text = (voice_text or result) + offer
+        result = format_list(current, own_chat)
+    elif status == "added" and offer:
+        result += "\n\n" + format_list(current, own_chat)
 
-    # List detection + structured items
-    structured_items = []
-    if status == "chat":
-        t = text.lower()
-        if any(h in t for h in LIST_HINTS):
-            status = "list"
-            structured_items = _items_as_structured(get_shopping_list())
-            # Voice-only offer to text when list is long (unchanged behavior)
-            if voice_mode and len(structured_items) >= 5:
-                result += " Want me to text it to you?"
-                if voice_text:
-                    voice_text += " Want me to text it to you?"
-
-    return {"response_text": result, "voice_text": voice_text, "status": status, "items": structured_items}
+    return {"response_text": result, "voice_text": voice_text, "status": status}

@@ -1,263 +1,69 @@
 import os
 import gspread
-from google.oauth2.credentials import Credentials
-from datetime import date, datetime
+from datetime import datetime
+from jarvis_core.config import today
+from jarvis_core.sheet_cache import SheetCache
 
-_cache = {
-    "property_profile": None,
-    "task_library": None,
-    "contractors": None,
-    "warranties": None,
-}
- 
-def _load_cache(tab=None):
-    """Load one or all tabs into cache."""
-    sheet = get_sheet()
-    tabs = [tab] if tab else ["property_profile", "task_library", "contractors", "warranties"]
-    tab_map = {
-        "property_profile": "Property_Profile",
-        "task_library": "Task_Library",
-        "contractors": "Contractors",
-        "warranties": "Warranties",
-    }
-    for t in tabs:
-        try:
-            _cache[t] = sheet.worksheet(tab_map[t]).get_all_records()
-            print(f"[Cache] Andy Mann: loaded {len(_cache[t])} rows from {tab_map[t]}", flush=True)
-        except Exception as e:
-            print(f"[Cache] Andy Mann: error loading {t}: {e}", flush=True)
- 
-def invalidate_cache():
-    for key in _cache:
-        _cache[key] = None
-    print("[Cache] Andy Mann: cache cleared", flush=True)
-
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive"
-]
-
-TOKEN_URI = "https://oauth2.googleapis.com/token"
+TABS = {"property_profile": "Property_Profile", "task_library": "Task_Library",
+        "contractors": "Contractors", "warranties": "Warranties"}
 
 _spreadsheet = None
 
 def get_sheet():
-    """Open the spreadsheet once per process and reuse it (same approach as
+    """The spreadsheet, opened once per process and reused (same approach as
     Miles Ahead). Re-authorizing and re-opening on every call added several
     Google round-trips per request and tripped the per-minute read quota."""
     global _spreadsheet
     if _spreadsheet is None:
         from jarvis_core.google_auth import get_credentials
-        creds = get_credentials()
-        client = gspread.authorize(creds)
+        client = gspread.authorize(get_credentials())
         _spreadsheet = client.open_by_key(os.getenv("GOOGLE_SHEET_ID"))
     return _spreadsheet
+
+_worksheets = {}
+
+def _tab(name):
+    """One of its tabs, opened once too."""
+    if name not in _worksheets:
+        _worksheets[name] = get_sheet().worksheet(TABS[name])
+    return _worksheets[name]
+
+# ─── Reads ───────────────────────────────────────────────────────────────────
+
+_cache = {name: SheetCache(f"Andy Mann, {title}", lambda name=name: _tab(name).get_all_records())
+          for name, title in TABS.items()}
+
+def _rows_or_none(name, read):
+    try:
+        return read()
+    except Exception as e:
+        print(f"[Cache] Andy Mann: couldn't read {TABS[name]}: {e}", flush=True)
+        return None
+
+def get_rows(name):
+    """A tab's rows, or None if the sheet couldn't be read."""
+    return _rows_or_none(name, _cache[name].get)
+
+def refresh():
+    """Read every tab afresh. One that is missing doesn't cost the others."""
+    for name in TABS:
+        _rows_or_none(name, _cache[name].refresh)
+
+# ─── Writes ──────────────────────────────────────────────────────────────────
 
 def format_date_for_sheet(date_str):
     try:
         d = datetime.strptime(date_str, "%Y-%m-%d")
         return f"{d.month}/{d.day}/{d.year}"
-    except:
+    except ValueError:
         return date_str
 
-def get_default_notice_days(frequency_value, frequency_unit):
-    try:
-        value = int(frequency_value)
-        unit = str(frequency_unit).strip().lower()
-        if unit == "days":
-            total_days = value
-        elif unit == "weeks":
-            total_days = value * 7
-        elif unit == "months":
-            total_days = value * 30
-        else:
-            total_days = 30
-        if total_days < 30:
-            return 0
-        elif total_days < 90:
-            return 1
-        else:
-            return 7
-    except:
-        return 1
-
-# ─── Property Profile ───────────────────────────────────────────────────────
-
-def get_home_info():
-    if _cache["property_profile"] is None:
-        _load_cache("property_profile")
-    rows = _cache["property_profile"]
-    return "\n".join([f"{r['Field']}: {r['Value']}" for r in rows])
-
-def add_or_update_property(field, value):
-    sheet = get_sheet().worksheet("Property_Profile")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if row["Field"].lower() == field.lower():
-            sheet.update_cell(i + 2, 2, value)
-            return "updated"
-    sheet.append_row([field, value])
-    _load_cache("property_profile")
-    return "added"
-
-def delete_property(field):
-    sheet = get_sheet().worksheet("Property_Profile")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if row["Field"].lower() == field.lower():
-            sheet.delete_rows(i + 2)
-            return True
-    _load_cache("property_profile")
-    return False
-
-# ─── Task Library ────────────────────────────────────────────────────────────
-
-def get_tasks():
-    if _cache["task_library"] is None:
-        _load_cache("task_library")
-    return _cache["task_library"]
-
 def update_last_completed(task_name, completed_date=None):
-    sheet = get_sheet().worksheet("Task_Library")
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    if completed_date is None:
-        completed_date = date.today().isoformat()
-    completed_date = format_date_for_sheet(completed_date)
-    for i, row in enumerate(records):
-        if row["Task"].lower() == task_name.lower():
-            col = headers.index("Last Completed") + 1
-            sheet.update_cell(i + 2, col, completed_date)
-            _load_cache("task_library")
+    sheet = _tab("task_library")
+    completed_date = format_date_for_sheet(completed_date or today().isoformat())
+    for i, row in enumerate(sheet.get_all_records()):
+        if str(row["Task"]).strip().lower() == task_name.strip().lower():
+            sheet.update_cell(i + 2, list(row).index("Last Completed") + 1, completed_date)
+            _cache["task_library"].load()
             return True
     return False
-
-def update_notice_days(task_name, notice_days):
-    sheet = get_sheet().worksheet("Task_Library")
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    for i, row in enumerate(records):
-        if row["Task"].lower() == task_name.lower():
-            col = headers.index("Reminder Notice (Days)") + 1
-            sheet.update_cell(i + 2, col, notice_days)
-            return True
-    _load_cache("task_library")
-    return False
-
-def delete_task(task_name):
-    sheet = get_sheet().worksheet("Task_Library")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if row["Task"].lower() == task_name.lower():
-            sheet.delete_rows(i + 2)
-            return True
-    _load_cache("task_library")
-    return False
-
-def add_task(task, system, frequency_value, frequency_unit, last_completed="", notice_days=""):
-    sheet = get_sheet().worksheet("Task_Library")
-    if last_completed:
-        last_completed = format_date_for_sheet(last_completed)
-    if not notice_days:
-        notice_days = get_default_notice_days(frequency_value, frequency_unit)
-    sheet.append_row([task, system, frequency_value, frequency_unit, last_completed, notice_days])
-    _load_cache("task_library")
-    # ─── Contractors ─────────────────────────────────────────────────────────────
-
-def get_contractors():
-    if _cache["contractors"] is None:
-        _load_cache("contractors")
-    return _cache["contractors"]
-
-def get_contractors_by_trade(trade):
-    contractors = get_contractors()
-    matches = []
-    for c in contractors:
-        if trade.lower() in str(c.get("Trade", "")).lower():
-            matches.append(c)
-    matches.sort(key=lambda x: int(x.get("Rank", 99) or 99))
-    return matches
-
-def add_contractor(name, trade, rank="", phone="", email="", website="", rate="", notes=""):
-    sheet = get_sheet().worksheet("Contractors")
-    sheet.append_row([name, trade, rank, phone, email, website, rate, notes])
-    _load_cache("contractors")
-
-def update_contractor(name, field, value):
-    sheet = get_sheet().worksheet("Contractors")
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    for i, row in enumerate(records):
-        if row["Name"].lower() == name.lower():
-            # Case-insensitive column match
-            headers_lower = [h.lower() for h in headers]
-            field_lower = field.lower()
-            if field_lower not in headers_lower:
-                print(f"Column '{field}' not found in headers: {headers}", flush=True)
-                return False
-            col = headers_lower.index(field_lower) + 1
-            sheet.update_cell(i + 2, col, value)
-            return True
-    _load_cache("contractors")
-    return False
-
-def delete_contractor(name):
-    sheet = get_sheet().worksheet("Contractors")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if row["Name"].lower() == name.lower():
-            sheet.delete_rows(i + 2)
-            return True
-    _load_cache("contractors")
-    return False
-
-    # ─── Warranties ──────────────────────────────────────────────────────────────
-
-def get_warranties():
-    if _cache["warranties"] is None:
-        _load_cache("warranties")
-    return _cache["warranties"]
-
-def add_warranty(item, category, purchase_date, warranty_years, model="", serial="", cost="", vendor="", notes=""):
-    sheet = get_sheet().worksheet("Warranties")
-    if purchase_date:
-        purchase_date = format_date_for_sheet(purchase_date)
-    sheet.append_row([item, category, purchase_date, warranty_years, "", model, serial, cost, vendor, notes])
-    _load_cache("warranties")
-
-def update_warranty(item, field, value):
-    sheet = get_sheet().worksheet("Warranties")
-    records = sheet.get_all_records()
-    headers = sheet.row_values(1)
-    for i, row in enumerate(records):
-        if row["Item"].lower() == item.lower():
-            col = headers.index(field) + 1
-            sheet.update_cell(i + 2, col, value)
-            return True
-    _load_cache("warranties")
-    return False
-
-def delete_warranty(item):
-    sheet = get_sheet().worksheet("Warranties")
-    records = sheet.get_all_records()
-    for i, row in enumerate(records):
-        if row["Item"].lower() == item.lower():
-            sheet.delete_rows(i + 2)
-            return True
-    _load_cache("warranties")
-    return False
-
-def get_property_items():
-    """Get list of appliance/system items from Property Profile for consistency."""
-    known_systems = [
-        "hvac upstairs", "hvac downstairs", "water filtration",
-        "roof", "water shutoff system", "alarm system",
-        "water heater", "dryer", "washer", "refrigerator"
-    ]
-    sheet = get_sheet().worksheet("Property_Profile")
-    rows = sheet.get_all_records()
-    items = []
-    for row in rows:
-        if row["Field"].lower() in known_systems:
-            items.append(row["Field"])
-    return items

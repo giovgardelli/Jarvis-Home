@@ -1,34 +1,30 @@
 from flask import Flask, request, jsonify
+from jarvis_core import service
 from jarvis_core.config import TIMEZONE
+from jarvis_core.flight_calendar import spoken_city, time_of
 from dotenv import load_dotenv
 import os
 import json
-import requests
 from datetime import datetime, timedelta
 import pytz
-import time
 
 load_dotenv()
 
-from calendar_reader import get_todays_flights, get_upcoming_flights, get_flights_to_track, invalidate_cache
+from calendar_reader import get_todays_flights, get_flights_to_track, invalidate_cache
 from flight_tracker import get_live_flight, parse_flight_status, format_time
 from agent import chat
 from jarvis_core.voice import split_voice
-from uber import parse_uber_request, format_uber_message
 
 app = Flask(__name__)
 
 TELEGRAM_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN")
 RECIPIENT_CHAT_ID = os.getenv("RECIPIENT_CHAT_ID")
 ALLOWED_CHAT_IDS  = [x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",")]
-GIO_CHAT_ID       = os.getenv("GIO_CHAT_ID", "")
 KENZ_CHAT_ID      = os.getenv("KENZ_CHAT_ID", "")
-TELEGRAM_API      = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 PT = pytz.timezone(TIMEZONE)
 
 conversation_histories = {}
-last_mentioned_flight  = {}
 
 # ── Alert state (persisted to disk so restarts don't cause duplicates) ──────
 # Lives next to the code, not in /tmp, which the Pi wipes on reboot.
@@ -64,34 +60,12 @@ def prune_alert_state():
 # ── Telegram helpers ──────────────────────────────────────────────────────────
 
 def send_telegram(chat_id, message):
-    url     = f"{TELEGRAM_API}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
-    try:
-        requests.post(url, json=payload, timeout=10)
-        print(f"Sent to {chat_id}: {message[:60]}...", flush=True)
-    except Exception as e:
-        print(f"Telegram error: {e}", flush=True)
+    return service.send_telegram(TELEGRAM_TOKEN, chat_id, message)
 
 def send_to_recipient(message):
-    send_telegram(RECIPIENT_CHAT_ID, message)
-
-
-# ── Uber helpers ──────────────────────────────────────────────────────────────
-
-def is_uber_request(text):
-    return any(w in text.lower() for w in ["uber", "ride to", "car to", "take me to", "pick me up"])
-
-def get_relevant_flight(text, chat_id):
-    if chat_id in last_mentioned_flight:
-        return last_mentioned_flight[chat_id]
-    if any(w in text.lower() for w in ["airport", "lax", "sfo", "flight"]):
-        flights = get_todays_flights()
-        if flights:
-            return flights[0]
-        upcoming = get_upcoming_flights(days_ahead=7)
-        if upcoming:
-            return upcoming[0]
-    return None
+    """True once Telegram has the message: an alert that didn't arrive is
+    tried again at the next check."""
+    return send_telegram(RECIPIENT_CHAT_ID, message)
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -117,58 +91,23 @@ def handle_telegram_update(update):
     if not text:
         return
 
-    if chat_id not in conversation_histories:
-        conversation_histories[chat_id] = []
-    history = conversation_histories[chat_id]
+    speaker = "kenz" if chat_id == KENZ_CHAT_ID else "gio"
+    history = conversation_histories.setdefault(chat_id, [])
 
     try:
-        if is_uber_request(text) and chat_id == GIO_CHAT_ID:
-            flight       = get_relevant_flight(text, chat_id)
-            request_data = parse_uber_request(text, flight_context=flight)
-            if request_data.get("for_airport") and not request_data.get("destination_lat"):
-                request_data.update({
-                    "destination_name":  "LAX Airport",
-                    "destination_lat":   33.9416,
-                    "destination_lng":   -118.4085,
-                    "destination_line1": "Los Angeles International Airport",
-                    "destination_line2": "Los Angeles, CA 90045"
-                })
-            reply = format_uber_message(request_data, flight)
-            send_telegram(chat_id, reply)
-
-        elif is_uber_request(text) and chat_id == KENZ_CHAT_ID:
-            send_telegram(chat_id, "Sorry, Uber booking is only available for Gio!")
-
-        else:
-            reply = chat(text, history)
-
-            if any(w in reply.lower() for w in ["flight", "departs", "wn", "delta", "united", "alaska", "southwest"]):
-                upcoming = get_upcoming_flights(days_ahead=60)
-                if upcoming:
-                    for flight in upcoming:
-                        if (flight.get("flight_number", "").lower() in reply.lower() or
-                                flight.get("date", "") in reply):
-                            last_mentioned_flight[chat_id] = flight
-                            break
-                    else:
-                        last_mentioned_flight[chat_id] = upcoming[0]
-
-            history.append({"role": "user", "content": text})
-            history.append({"role": "assistant", "content": reply})
-            if len(history) > 10:
-                conversation_histories[chat_id] = history[-10:]
-
-            send_telegram(chat_id, reply)
+        reply = chat(text, history, speaker=speaker)
+        history += [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
+        del history[:-10]
+        send_telegram(chat_id, reply)
 
     except Exception as e:
-        print(f"ERROR: {str(e)}", flush=True)
+        print(f"ERROR: {service.redact(e)}", flush=True)
         send_telegram(chat_id, "Sorry, I ran into an error. Please try again.")
 
 
 @app.route("/jarvis", methods=["POST"])
 def jarvis_handler():
-    secret = request.headers.get("X-Jarvis-Secret", "")
-    if secret != os.environ.get("JARVIS_SECRET", ""):
+    if not service.authorized(request):
         return jsonify({"error": "unauthorized"}), 401
 
     data    = request.get_json() or {}
@@ -184,17 +123,15 @@ def jarvis_handler():
             response_text = "Flight data refreshed, sir."
             voice_text = "Flight data refreshed."
         else:
-            # Code-formatted quick answers carry airport codes and return no
-            # VOICE line, so the router's shortening pass still handles them
             response_text, voice_text = split_voice(chat(intent, [], speaker=speaker, voice_mode=voice_mode))
         print(f"[Drew Parture] Response: {response_text[:80]}", flush=True)
     except Exception as e:
         import traceback
-        print(f"[Drew Parture] Error: {e}", flush=True)
-        print(traceback.format_exc(), flush=True)
-        response_text = "Something went wrong checking your flights."
+        print(f"[Drew Parture] Error: {service.redact(e)}", flush=True)
+        print(service.redact(traceback.format_exc()), flush=True)
+        return jsonify({"response_text": "Something went wrong checking your flights.", "status": "error"})
 
-    return jsonify({"response_text": response_text, "voice_text": voice_text, "notify_target": None})
+    return jsonify({"response_text": response_text, "voice_text": voice_text})
 
 
 @app.route("/daily-init", methods=["POST", "GET"])
@@ -203,19 +140,24 @@ def daily_init():
     try:
         prune_alert_state()
         invalidate_cache()
-        morning_flight_check()
-        flights = get_todays_flights()
-        if flights:
-            return jsonify({"status": "ok", "flights_found": len(flights)})
-        return jsonify({"status": "ok", "flights_found": 0, "message": "No flights today"})
+        return jsonify({"status": "ok", "flights_found": len(morning_flight_check())})
     except Exception as e:
-        print(f"Daily init error: {e}", flush=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"Daily init error: {service.redact(e)}", flush=True)
+        return jsonify({"status": "error", "message": service.redact(e)}), 500
+
+
+# ── Live alerts ───────────────────────────────────────────────────────────────
+
+PREDEP_MINUTES  = 120     # the first alert goes out this long before departure
+DELAY_MINUTES   = 10      # a shorter delay counts as on time
+LANDING_MINUTES = 30      # in the air, the next lookup is this long before it should land
+GIVE_UP_HOURS   = 3       # no word of a landing this long after it was due: stop asking
 
 
 @app.route("/flight-check", methods=["POST", "GET"])
 def flight_check():
-    """Runs every 30 minutes. Handles pre-departure, delay, departure, and arrival alerts.
+    """Runs every 30 minutes. Handles pre-departure, delay, cancellation,
+    departure, and arrival alerts.
 
     Uses a rolling window (departed up to 12h ago → next 36h), NOT the 9AM
     window of the morning heads-up: a 7–9AM flight is skipped by the 7AM
@@ -227,147 +169,131 @@ def flight_check():
         if not flights:
             print("No flights to track, nothing to check.", flush=True)
             return jsonify({"status": "ok", "message": "No flights to track"})
-
-        now          = datetime.now(PT)
-        state        = load_alert_state()
-        state_updated = False
-
+        state = load_alert_state()
         for flight in flights:
-            flight_num = flight.get("flight_number", "")
-            if not flight_num:
-                print("Skipping flight with no flight number.", flush=True)
-                continue
-
-            dep_str = flight.get("departure_time", "")
             try:
-                dep_dt = datetime.fromisoformat(dep_str).astimezone(PT)
-            except Exception:
-                print(f"Could not parse departure time for {flight_num}, skipping.", flush=True)
-                continue
-
-            # Keyed by flight + date: flight numbers repeat on other days
-            state_key     = f"{flight_num}|{dep_dt.date().isoformat()}"
-            flight_state  = state.setdefault(state_key, {})
-            time_to_dep   = (dep_dt - now).total_seconds() / 60  # minutes until departure
-
-            # Fully tracked — don't spend AviationStack calls on it
-            if flight_state.get("arrived_alerted"):
-                continue
-
-            # First seen after it already left (e.g. service was down):
-            # skip the stale "on time" message, but keep tracking departed/landed
-            if time_to_dep <= 0 and not flight_state.get("predep_alerted"):
-                flight_state["predep_alerted"] = True
-                flight_state["last_delay_alerted"] = 0
-                state_updated = True
-
-            # ── Pre-departure check (2 hours before, once only) ───────────────
-            if time_to_dep <= 120 and not flight_state.get("predep_alerted"):
-                live   = get_live_flight(flight_num, dep_dt)
-                status = parse_flight_status(live)
-
-                if status:
-                    delay_minutes = status.get("delay_minutes") or 0
-                    if delay_minutes > 10:
-                        new_dep = format_time(status.get("estimated_departure") or status.get("scheduled_departure"))
-                        new_arr = format_time(status.get("estimated_arrival") or status.get("scheduled_arrival"))
-                        msg  = f"⏰ *{flight_num} is delayed*\n\n"
-                        msg += f"New departure: *{new_dep}*\n"
-                        msg += f"New arrival: *{new_arr}*\n"
-                        msg += f"Delay: {delay_minutes} min"
-                    else:
-                        dep_time = format_time(status.get("scheduled_departure"))
-                        arr_time = format_time(status.get("scheduled_arrival"))
-                        msg  = f"✅ *{flight_num} is on time*\n\n"
-                        msg += f"Departs: *{dep_time}*\n"
-                        msg += f"Arrives: *{arr_time}*"
-                else:
-                    # No live data yet — still send a basic on-time message from calendar
-                    dep_time = format_time(dep_dt)
-                    msg  = f"✅ *{flight_num} is on time*\n\n"
-                    msg += f"Departs: *{dep_time}*"
-
-                send_to_recipient(msg)
-                flight_state["predep_alerted"] = True
-                flight_state["last_delay_alerted"] = 0
-                state_updated = True
-
-            # ── Ongoing checks after pre-departure alert fired ────────────────
-            elif flight_state.get("predep_alerted"):
-                live   = get_live_flight(flight_num, dep_dt)
-                status = parse_flight_status(live)
-
-                if not status:
-                    print(f"No live status for {flight_num}.", flush=True)
-                    continue
-
-                flight_status = status.get("flight_status", "")
-                delay_minutes = status.get("delay_minutes") or 0
-                actual_dep    = status.get("actual_departure")
-                scheduled_dep = status.get("scheduled_departure")
-                estimated_dep = status.get("estimated_departure")
-                actual_arr    = status.get("actual_arrival")
-                scheduled_arr = status.get("scheduled_arrival")
-                estimated_arr = status.get("estimated_arrival")
-
-                # Departed / landed are keyed off the actual wheels-up / wheels-down
-                # timestamps, which AviationStack's free tier populates far earlier and
-                # more reliably than the `flight_status` string (that can lag a day or
-                # stay "scheduled" even after a real actual_departure appears). Status
-                # is kept only as a fallback signal.
-                has_departed = bool(actual_dep) or flight_status in ["active", "landed"]
-                has_landed   = bool(actual_arr) or flight_status == "landed"
-
-                # Departure alert
-                if has_departed and not flight_state.get("departed_alerted"):
-                    dep_time = format_time(actual_dep or scheduled_dep)
-                    arr_time = format_time(estimated_arr or scheduled_arr)
-                    msg  = f"🛫 *Gio's flight has departed!*\n\n"
-                    msg += f"{flight_num} · {status['origin']} → {status['destination']}\n"
-                    msg += f"Departed *{dep_time}* · Expected arrival *{arr_time}*"
-                    send_to_recipient(msg)
-                    flight_state["departed_alerted"] = True
-                    state_updated = True
-
-                # Delay update (only if not yet departed, and delay grew meaningfully)
-                elif not has_departed and delay_minutes > 10:
-                    last_delay = flight_state.get("last_delay_alerted", 0)
-                    if delay_minutes > last_delay + 9:
-                        new_dep = format_time(estimated_dep or scheduled_dep)
-                        new_arr = format_time(estimated_arr or scheduled_arr)
-                        msg  = f"⏰ *Delay update: {flight_num}*\n\n"
-                        msg += f"New departure: *{new_dep}*\n"
-                        msg += f"New arrival: *{new_arr}*\n"
-                        msg += f"Delay: {delay_minutes} min"
-                        send_to_recipient(msg)
-                        flight_state["last_delay_alerted"] = delay_minutes
-                        state_updated = True
-
-                # Arrival alert
-                if has_landed and not flight_state.get("arrived_alerted"):
-                    arr_time = format_time(actual_arr or scheduled_arr)
-                    msg  = f"🛬 *Gio has landed!*\n\n"
-                    msg += f"{flight_num} · Landed *{arr_time}*\n"
-                    msg += f"{status.get('destination_airport', '')} ({status['destination']})"
-                    send_to_recipient(msg)
-                    flight_state["arrived_alerted"] = True
-                    state_updated = True
-
-            if state_updated:
-                save_alert_state(state)
-                state_updated = False
-
-        # Catch updates left unsaved by a `continue` above
-        if state_updated:
-            save_alert_state(state)
-
+                check_flight(flight, state)
+            except Exception as e:      # the other flights still get their alerts
+                print(f"Couldn't check {flight.get('flight_number')}: {service.redact(e)}", flush=True)
         return jsonify({"status": "ok"})
 
     except Exception as e:
         import traceback
-        print(f"Flight check error: {e}", flush=True)
-        print(traceback.format_exc(), flush=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"Flight check error: {service.redact(e)}", flush=True)
+        print(service.redact(traceback.format_exc()), flush=True)
+        return jsonify({"status": "error", "message": service.redact(e)}), 500
+
+
+def landing_time(flight, live):
+    """When it should land, if known. On a late flight AviationStack's estimate
+    often stays the timetable's time: then it's the actual departure plus the
+    planned length. Without live times, it's what the calendar says."""
+    planned, estimate, left = (live.get(k) for k in ("scheduled_arrival", "estimated_arrival", "actual_departure"))
+    if left and planned and live.get("scheduled_departure") and estimate in (None, planned):
+        estimate = left + (planned - live["scheduled_departure"])
+    return estimate or planned or time_of(flight, "arrival_time")
+
+
+def check_flight(flight, state):
+    """Look up one flight and send the alert it calls for, if any. What has
+    been announced is noted in state only once Telegram has accepted it."""
+    flight_num = flight.get("flight_number", "")
+    dep_dt     = time_of(flight)
+    if not flight_num or not dep_dt:
+        print(f"Skipping {flight_num or 'flight with no flight number'}: no number or departure time.", flush=True)
+        return
+
+    # Keyed by flight + date: flight numbers repeat on other days
+    key  = f"{flight_num}|{dep_dt.date().isoformat()}"
+    seen = state.get(key, {})
+
+    def note(**facts):
+        state.setdefault(key, {}).update(facts)
+        save_alert_state(state)
+
+    def alert(message, **announced):
+        if send_to_recipient(message):
+            note(**announced)
+
+    # Nothing left to tell: don't spend AviationStack calls on it
+    if any(seen.get(end) for end in ("arrived_alerted", "disrupted_alerted", "gave_up")):
+        return
+    now         = datetime.now(PT)
+    if seen.get("next_lookup") and now < datetime.fromisoformat(seen["next_lookup"]):
+        return
+    time_to_dep = (dep_dt - now).total_seconds() / 60  # minutes until departure
+    if time_to_dep > PREDEP_MINUTES and not seen.get("predep_alerted"):
+        return
+
+    status        = parse_flight_status(get_live_flight(flight_num, dep_dt))
+    live          = status or {}
+    flight_status = live.get("flight_status", "")
+    delay         = live.get("delay_minutes")
+    new_dep       = format_time(live.get("estimated_departure") or live.get("scheduled_departure"))
+    new_arr       = format_time(live.get("estimated_arrival") or live.get("scheduled_arrival"))
+    landing       = landing_time(flight, live)
+
+    # Departed / landed are keyed off the actual wheels-up / wheels-down
+    # timestamps, which AviationStack's free tier populates far earlier and
+    # more reliably than the `flight_status` string (that can lag a day or
+    # stay "scheduled" even after a real actual_departure appears). Status
+    # is kept only as a fallback signal.
+    has_landed   = bool(live.get("actual_arrival")) or flight_status == "landed"
+    has_departed = bool(live.get("actual_departure")) or flight_status in ("active", "landed")
+
+    if flight_status in ("cancelled", "diverted"):
+        what = "❌ *{} is cancelled*" if flight_status == "cancelled" else "⚠️ *{} has been diverted*"
+        alert(f"{what.format(flight_num)}\n\n"
+              f"It was due to leave at *{format_time(dep_dt)}*. Check with the airline.", disrupted_alerted=True)
+
+    elif has_landed:
+        arr_time = format_time(live.get("actual_arrival")) if live.get("actual_arrival") else new_arr
+        alert(f"🛬 *Gio has landed!*\n\n"
+              f"{flight_num} · Landed *{arr_time}*\n"
+              f"{live.get('destination_airport', '')} ({live.get('destination', '')})",
+              arrived_alerted=True)
+
+    elif has_departed:
+        # Now there's nothing to tell until it's about to land
+        next_lookup = (landing - timedelta(minutes=LANDING_MINUTES)).isoformat() if landing else ""
+        if seen.get("departed_alerted"):
+            note(next_lookup=next_lookup)
+        else:
+            dep_time = format_time(live.get("actual_departure") or live.get("scheduled_departure"))
+            alert(f"🛫 *Gio's flight has departed!*\n\n"
+                  f"{flight_num} · {live.get('origin', '')} → {live.get('destination', '')}\n"
+                  f"Departed *{dep_time}* · Expected arrival *{format_time(landing)}*",
+                  departed_alerted=True, predep_alerted=True, next_lookup=next_lookup)
+
+    # Two hours before (once only)
+    elif not seen.get("predep_alerted") and time_to_dep > 0:
+        if not status:
+            message = (f"✈️ *{flight_num} leaves at {format_time(dep_dt)}*\n\n"
+                       "There's no live status for it yet, so check the airline for delays.")
+        elif (delay or 0) > DELAY_MINUTES:
+            message = (f"⏰ *{flight_num} is delayed*\n\n"
+                       f"New departure: *{new_dep}*\nNew arrival: *{new_arr}*\nDelay: {delay} min")
+        else:
+            message = (f"✅ *{flight_num} is on time*\n\n"
+                       f"Departs: *{format_time(live.get('scheduled_departure'))}*\n"
+                       f"Arrives: *{format_time(live.get('scheduled_arrival'))}*")
+        alert(message, predep_alerted=True, last_delay_alerted=delay or 0)
+
+    # Still on the ground: say so when the delay has changed, shorter included
+    # (whoever planned around the long one would miss the flight)
+    elif delay is not None:
+        last = seen.get("last_delay_alerted", 0)
+        if abs(delay - last) >= DELAY_MINUTES and max(delay, last) > DELAY_MINUTES:
+            alert(f"⏰ *Delay update: {flight_num}*\n\n"
+                  f"New departure: *{new_dep}*\nNew arrival: *{new_arr}*\n"
+                  + (f"Delay: {delay} min" if delay > DELAY_MINUTES else "No delay now"),
+                  predep_alerted=True, last_delay_alerted=delay)
+
+    elif not status:
+        print(f"No live status for {flight_num}.", flush=True)
+
+    if (has_departed or not status) and now > (landing or dep_dt) + timedelta(hours=GIVE_UP_HOURS):
+        note(gave_up=True)
 
 
 @app.route("/test-flight")
@@ -379,12 +305,12 @@ def test_flight():
 # ── Morning flight check ──────────────────────────────────────────────────────
 
 def morning_flight_check():
-    """Sends a simple heads-up message for each flight today. No status lookup."""
+    """Sends a simple heads-up message for each flight today. No status lookup.
+    Returns the flights it looked at."""
     print("Running morning flight check...", flush=True)
     flights = get_todays_flights()
     if not flights:
         print("No flights today.", flush=True)
-        return
 
     now          = datetime.now(PT)
     window_start = now.replace(hour=9, minute=0, second=0, microsecond=0)
@@ -392,15 +318,9 @@ def morning_flight_check():
 
     for flight in flights:
         flight_num = flight.get("flight_number", "")
-        if not flight_num:
-            print("Skipping flight with no flight number.", flush=True)
-            continue
-
-        dep_str = flight.get("departure_time", "")
-        try:
-            dep_dt = datetime.fromisoformat(dep_str).astimezone(PT)
-        except Exception as e:
-            print(f"Could not parse time for {flight_num}: {e} — skipping.", flush=True)
+        dep_dt     = time_of(flight)
+        if not flight_num or not dep_dt:
+            print(f"Skipping {flight_num or 'flight with no flight number'}: no number or departure time.", flush=True)
             continue
 
         # Intentional: flights 7–9AM today are skipped (already on the way at
@@ -410,10 +330,10 @@ def morning_flight_check():
             print(f"Skipping {flight_num} — outside 9AM window.", flush=True)
             continue
 
-        destination = flight.get("destination", "")
-        dep_time    = dep_dt.strftime("%-I:%M %p")
-        day_word    = "today" if dep_dt.date() == now.date() else "tomorrow"
-
-        msg = f"✈️ Gio has a flight to *{destination}* {day_word} at *{dep_time}*"
-        send_to_recipient(msg)
+        city     = spoken_city(flight.get("destination", ""))
+        where    = f" to *{city}*" if city else ""
+        day_word = "today" if dep_dt.date() == now.date() else "tomorrow"
+        send_to_recipient(f"✈️ Gio has a flight{where} {day_word} at *{dep_dt.strftime('%-I:%M %p')}*")
         print(f"Morning brief sent for {flight_num}.", flush=True)
+
+    return flights

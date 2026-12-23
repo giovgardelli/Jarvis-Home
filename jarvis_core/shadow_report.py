@@ -124,7 +124,8 @@ def report(routing_log=None, router_shadow=None, stt_shadow=None, min_similarity
                        f"          {_pct(lv['agreement']) if lv['handled'] else '—'}")
     rec = cs["recommended"]
     if rec:
-        out.append(f"READY: set ROUTER_CLASSIFIER=on and ROUTER_CLASSIFIER_MIN_CONFIDENCE={rec['confidence']} "
+        out.append(f"READY: put export ROUTER_CLASSIFIER=on and export ROUTER_CLASSIFIER_MIN_CONFIDENCE="
+                   f"{rec['confidence']} in ~/.jarvis_env "
                    f"— {_pct(rec['coverage'])} of these requests would skip the Claude routing call "
                    f"at {_pct(rec['agreement'])} agreement.")
     else:
@@ -143,7 +144,7 @@ def report(routing_log=None, router_shadow=None, stt_shadow=None, min_similarity
                 f"{_pct(ss['word_error_rate'])}",
                 f"  same routing decision: {_pct(ss['same_decision'])}"]
         if ss["ready"]:
-            out.append("READY: set LOCAL_STT=on — your recordings stay on the Pi, no slower, same decisions.")
+            out.append("READY: put export LOCAL_STT=on in ~/.jarvis_env — your recordings stay on the Pi, no slower, same decisions.")
         else:
             reasons = []
             if ss["rows"] < MIN_ROWS:
@@ -154,7 +155,7 @@ def report(routing_log=None, router_shadow=None, stt_shadow=None, min_similarity
                 reasons.append(f"same decision {_pct(ss['same_decision'])} < {_pct(STT_SAME_DECISION_TARGET)}")
             out.append("NOT YET: " + "; ".join(reasons) + ".")
     elif not ss.get("errors"):
-        out.append("No data yet — set LOCAL_STT=shadow in ~/.jarvis_env (after installing Moonshine).")
+        out.append("No data yet — put export LOCAL_STT=shadow in ~/.jarvis_env (after installing Moonshine).")
     return "\n".join(out)
 
 

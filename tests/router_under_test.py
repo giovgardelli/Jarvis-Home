@@ -15,7 +15,6 @@ def get_router():
         os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
         os.environ.setdefault("JARVIS_STATE_DB", os.path.join(tempfile.mkdtemp(), "state.db"))
         from jarvis_core import router as r
-        r._log_routing_decision = lambda *a, **k: None
         # keep test logs out of the real home folder
         tmp = tempfile.mkdtemp()
         r.ROUTING_LOG_PATH = os.path.join(tmp, "routing_log.csv")

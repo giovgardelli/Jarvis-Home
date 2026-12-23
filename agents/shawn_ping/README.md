@@ -1,13 +1,20 @@
 # Shawn Ping — shared shopping list
 
 A shopping list two people can add to by text or voice. Stored in a Google
-Sheet you own, so you can also edit it from your phone.
+Sheet you own, so you can also edit it from your phone: Shawn picks that up
+within the hour.
 
 > "Add oat milk and eggs to the list" · "What's on the shopping list?" ·
 > "Remove item 3" · "1 4" (removes items 1 and 4) · "Clear the eggs"
 
 It warns about near-duplicates ("similar item already on the list: *Oat
-milk*. Same thing?") and, when the list reaches 7 items, offers to text it.
+milk*. Same thing?"). When the list reaches 7 items it adds the whole list to
+its reply or, by voice, offers to text it. Asked to remove something that isn't
+there, it says so.
+
+A number means the list *you* last saw in this bot's chat today, even if the
+other person has taken something off since. (In Jarvis's chat, numbers are the
+morning brief's, so there the list comes without them.)
 
 ## Use it on its own (Telegram bot)
 

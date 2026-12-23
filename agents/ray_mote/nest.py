@@ -72,7 +72,8 @@ def _call(method, path, body=None):
         print(f"[Nest] {method} {path} → {resp.status_code}: {resp.text[:300]}", flush=True)
         if resp.status_code == 429:
             raise NestError("Nest says too many changes at once. Give it a minute.")
-        raise NestError("Nest didn't accept that change.")
+        raise NestError("I couldn't read the thermostats right now." if method == "GET"
+                        else "Nest didn't accept that change.")
     return resp.json() if resp.text else {}
 
 

@@ -13,6 +13,8 @@ import threading
 import time
 import requests
 
+from jarvis_core.service import redact
+
 
 def start_polling(token, handler, drop_pending=True):
     """Start a daemon thread that long-polls Telegram and calls handler(update).
@@ -32,7 +34,7 @@ def start_polling(token, handler, drop_pending=True):
                 timeout=10,
             )
         except Exception as e:
-            print(f"[Poll] deleteWebhook failed: {e}", flush=True)
+            print(f"[Poll] deleteWebhook failed: {redact(e)}", flush=True)
 
         offset = None
         while True:
@@ -52,13 +54,13 @@ def start_polling(token, handler, drop_pending=True):
                         handler(upd)
                     except Exception as e:
                         import traceback
-                        print(f"[Poll] handler error: {e}", flush=True)
-                        print(traceback.format_exc(), flush=True)
+                        print(f"[Poll] handler error: {redact(e)}", flush=True)
+                        print(redact(traceback.format_exc()), flush=True)
             except requests.exceptions.RequestException as e:
-                print(f"[Poll] network error: {e}", flush=True)
+                print(f"[Poll] network error: {redact(e)}", flush=True)
                 time.sleep(3)
             except Exception as e:
-                print(f"[Poll] loop error: {e}", flush=True)
+                print(f"[Poll] loop error: {redact(e)}", flush=True)
                 time.sleep(3)
 
     t = threading.Thread(target=_loop, daemon=True, name="telegram-poll")

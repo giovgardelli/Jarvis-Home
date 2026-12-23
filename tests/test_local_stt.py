@@ -40,6 +40,20 @@ class Adapter(unittest.TestCase):
         self.assertTrue(seen["existed"])
         self.assertFalse(os.path.exists(seen["path"]), "temp file cleaned up")
 
+    def test_the_model_is_loaded_once(self):
+        """Given just a name, Moonshine's transcribe() loads it on every call."""
+        loads, used = [], []
+
+        class MoonshineOnnxModel:
+            def __init__(self, model_name):
+                loads.append(model_name)
+        reset_backend(types.SimpleNamespace(MoonshineOnnxModel=MoonshineOnnxModel,
+                                            transcribe=lambda path, model: used.append(model) or ["hi"]))
+        for _ in range(3):
+            local_stt.transcribe(b"wav")
+        self.assertEqual(loads, [local_stt.MODEL])
+        self.assertEqual((len(used), len(set(used))), (3, 1))
+
     def test_not_installed_is_reported_not_fatal(self):
         reset_backend(None)
         self.assertFalse(local_stt.available())
@@ -88,6 +102,16 @@ class VoiceLoopModes(unittest.TestCase):
         self.assertEqual(row["deepgram_decision"], "shawn_ping")
         self.assertTrue(row["local_decision"])
         self.assertEqual(row["error"], "")
+
+    def test_a_spoken_code_is_not_logged(self):
+        local_stt.MODE = "shadow"
+        for heard in ("remember the gate code is 4321", "remember the great cold is 4321"):   # by Deepgram
+            self.jp.transcribe = lambda wav, heard=heard: heard
+            reset_backend(types.SimpleNamespace(transcribe=lambda path, model: ["remember the gate code is 4321"]))
+            self.jp._handle_command(None, None, time.time())
+            self.flush_shadow()
+        self.assertEqual(len(self.routed), 2)
+        self.assertFalse(os.path.exists(local_stt.SHADOW_PATH))
 
     def test_shadow_survives_missing_moonshine(self):
         local_stt.MODE = "shadow"
