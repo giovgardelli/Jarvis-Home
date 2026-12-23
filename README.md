@@ -99,9 +99,11 @@ replies, web questions — and how to keep more of it local is covered in
   Miles the new price to beat. "Forget everything" asks if you're sure. Requests
   with a password or a code in them no longer end up in the log files (older
   files: [docs/going-local.md](docs/going-local.md)).
-  *Updating an older copy:* Drew's Uber links and Telegram voice notes are gone,
-  and a flight that only says where to ("Flight to Baltimore") has its fare
-  tracked only if you set `USUAL_ROUTE` ([Miles Ahead](agents/miles_ahead/README.md)).
+  *Updating an older copy:* `JARVIS_SECRET` in `~/.jarvis_env` can't be blank any
+  more: the agents then refuse every request. Drew's Uber links and Telegram
+  voice notes are gone, and a flight that only says where to ("Flight to
+  Baltimore") has its fare tracked only if you set `USUAL_ROUTE`
+  ([Miles Ahead](agents/miles_ahead/README.md)).
 - **Nov 2026** — "1 done" from the morning brief ticks off the exact task, with
   no AI call in between. Agents' conversation memory resets each day, so an
   old message can't contradict today's data. The "on it" clips while Jarvis
