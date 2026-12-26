@@ -24,6 +24,8 @@ See README.md for the architecture and docs/ for guides.
   keeps tokens out of the logs), Google Calendar (`flight_calendar.py`).
 - A rule that acts on words without asking Claude must check
   `questions.is_question()` first: "did you stop the music?" isn't "stop".
+- Lengths of time people say ("an hour and a half", "until 9 pm") are read and
+  said by `jarvis_core/lengths.py`.
 - Task lists, their wording and "2 done" are written in code by
   `jarvis_core/task_list.py`. In Jarvis's chat the only numbers are the morning
   brief's; in an agent's own chat a number means the list that person last saw.

@@ -180,12 +180,14 @@ def _owner_answer(text, chat):
 # "Upstairs or downstairs?" (Ray Mote): the agent returns status "question"
 # and the words that answer it ("<number>" for any number). A short reply
 # containing one goes straight back to that agent; anything else is a new request.
+# Without a question they're what would be about it: "The upstairs fan is on" →
+# "turn it off".
 
 _pending_agent = {}            # chat -> {"agent", "answers", "expires"}
 
 
 def _remember_question(result, agent_id, chat):
-    if result.get("status") == "question" and result.get("answers"):
+    if result.get("answers"):
         _pending_agent[chat] = {"agent": agent_id, "answers": result["answers"],
                                 "expires": time.time() + OWNER_ANSWER_TIMEOUT}
 
@@ -616,10 +618,30 @@ NOT_CLIMATE = [
     "clean", "inspect", "broken", "leak", "leaking", "noise", "battery", "batteries", "buy", "order",
     "install", "outside", "weather", "forecast", "tomorrow", "this week", "next week", "weekend",
     "oven", "grill", "cook", "cooking", "bake", "baking", "fridge", "freezer", "water heater",
-    "pool", "hot tub", "shower", "fever"
+    "pool", "hot tub", "shower", "fever",
+    # "remind me to turn off the heat" is for the to-do list
+    "remind", "reminder", "to-do", "to do list", "todo", "task", "tasks"
 ]
 SET_TO_NUMBER = re.compile(r"\b(?:set|put|turn|change|keep|make) (?:it|that|things|everything|"
                            r"upstairs|downstairs|both)(?: up| down)? (?:to |at )?([4-9]\d)\b(?! ?(?:%|percent))")
+
+# The heating and cooling system's own fan: "the fan", "both fans", "the upstairs
+# fan". Any other is left to Claude ("the ceiling fan", "a fan of the Lakers")
+FAN = r"(?:^|\b(?:the|both|all|my|our|hvac|ac|a/c|furnace|system|nest|upstairs|downstairs|on|off|run|start|stop|and) )fans?\b(?! of\b)"
+# ...when it's to be run or stopped, or asked about
+FAN_RE = re.compile(rf"\b(?:run|start|stop|turn|switch|put|keep|leave|shut|kill|cancel|set|left on)\w*\b.*{FAN}"
+                    rf"|{FAN}.*\b(?:on|off|run|running|runs|start|stop|stops|timer|left|for)\b")
+FAN_TIMER_RE = re.compile(rf"\bfans?(?:'s)? timers?\b|\btimers? (?:for [\w ]+ (?:minutes?|hours?) )?(?:for|on) "
+                          rf"(?:(?:the|both|all|my|our) )*{FAN}")
+
+
+def _is_fan(text):
+    """About the fan Ray Mote runs: "run the fan for 30 minutes", "set the fan
+    timer", "how much time is left on the fan?"."""
+    t = _normalize(text)
+    if _contains(t, TIMER_NOUNS) and not FAN_TIMER_RE.search(t):    # "set a timer to turn off the fan"
+        return False
+    return bool(registry_agent("ray_mote") and FAN_RE.search(t) and not _contains(t, NOT_CLIMATE))
 
 
 def _is_climate(text):
@@ -627,7 +649,7 @@ def _is_climate(text):
     t = _normalize(text)
     if _contains(t, NOT_CLIMATE):
         return False
-    if _contains(t, COMFORT_PHRASES) or SET_TO_NUMBER.search(t):
+    if _contains(t, COMFORT_PHRASES) or SET_TO_NUMBER.search(t) or _is_fan(t):
         return True
     if _contains(t, ["thermostat", "thermostats", "eco mode", "heat and cool"]):
         return True
@@ -847,7 +869,7 @@ def _is_music_request(text):
 
 
 def _is_timer_request(text):
-    return any([
+    return not _is_fan(text) and any([
         _is_time_query(text),
         _is_timer_set(text),
         _is_alarm_set(text),
@@ -989,7 +1011,7 @@ def dispatch(agent_id, intent, params, speaker, voice_mode=True, chat_id=0):
             "voice_text": data.get("voice_text"),
             "status": data.get("status", "unknown"),
             "tasks": data.get("tasks", []),
-            "answers": data.get("answers", []),   # with status "question"
+            "answers": data.get("answers", []),   # words that bring the next reply back to it
         }
     except requests.exceptions.Timeout:
         return error(f"{name} is taking too long — please try again in a moment.")

@@ -19,7 +19,7 @@ request
   ├─ "what are my priorities"                 → to-do list + home maintenance, no AI call
   ├─ explicit web search ("search for…")      → Gemini with Google Search
   ├─ unambiguous shortcut (shopping, flights,
-  │   thermostat)                             → that agent, no AI call
+  │   thermostat and its fan)                 → that agent, no AI call
   └─ everything else                          → Claude Haiku picks the agent
                                                 (by voice it can also say "not meant
                                                 for me": overheard talk gets no reply)
@@ -78,7 +78,9 @@ request
   "Upstairs or downstairs?") returns `status: "question"` and the words that
   answer it (`answers`; `"<number>"` stands for any number, as in Miles Ahead's
   "What did you pay for Denver?"). A short reply containing one of them goes
-  straight back to that agent; anything else is treated as a new request. Open
+  straight back to that agent; anything else is treated as a new request. An
+  agent can send `answers` without asking anything: after "The upstairs fan is
+  on for 1 hour", "turn it off" goes to Ray Mote. Open
   questions are kept per chat, so one person's message never answers a
   question the other was asked.
 - **Jarvis's own questions** ("What should I tell Kenz?", or "Are you sure?"

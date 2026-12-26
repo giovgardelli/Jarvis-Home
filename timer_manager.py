@@ -12,6 +12,7 @@ from datetime import datetime
 import pytz
 
 from jarvis_core.config import TIMEZONE, home_path
+from jarvis_core.lengths import words as _duration
 
 PT = pytz.timezone(TIMEZONE)
 
@@ -248,14 +249,6 @@ def set_alarm(name: str, target_timestamp: float, change=False) -> str:
 # ── In words ──────────────────────────────────────────────────────────────────
 
 NO_TIMERS = "There's no timer running."
-
-
-def _duration(seconds, as_name=False):
-    """"1 hour and 5 minutes"; as what a timer is called: "1 hour 5 minute"."""
-    hours, rest = divmod(int(seconds), 3600)
-    parts = [(hours, "hour"), (rest // 60, "minute"), (0 if hours else rest % 60, "second")]
-    return (" " if as_name else " and ").join(
-        f"{n} {unit}{'s' if n != 1 and not as_name else ''}" for n, unit in parts if n)
 
 
 def _clock(timestamp):

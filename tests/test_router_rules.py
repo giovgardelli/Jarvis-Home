@@ -1,5 +1,6 @@
 """Which path each phrase takes through the router's keyword rules."""
 import unittest
+from unittest import mock
 
 from router_under_test import get_router
 
@@ -215,6 +216,34 @@ CASES = {
     "is it possible to turn down the music": "music:down",
     "why don't you stop the music": "music:stop",
     "turn it up so I know what he's saying": "music:up",
+    # the fan of the heating and cooling is Ray Mote's, also when "timer" is in it
+    "turn on the fan": "ray_mote",
+    "run both fans until 9 pm": "ray_mote",
+    "can you turn the upstairs fan on for an hour?": "ray_mote",
+    "Jarvis, stop the fan": "ray_mote",
+    "fan off": "ray_mote",
+    "turn off the fan in 30 minutes": "ray_mote",
+    "turn off the heat and run the fan": "ray_mote",
+    "how much longer will the fan run": "ray_mote",
+    "are the fans running": "ray_mote",
+    "set the fan timer for 30 minutes": "ray_mote",
+    "set a 20 minute timer for the upstairs fan": "ray_mote",
+    "cancel the fan timer": "ray_mote",
+    "how much time is left on the fan": "ray_mote",
+    # ...but a timer that rings isn't, nor are other fans, or a reminder
+    "set a timer for 30 minutes to turn off the fan": "timer",
+    "remind me in 30 minutes to turn off the fan": "timer",
+    "remind me to turn off the fan": "haiku",
+    "remind me to turn off the heat": "haiku",
+    "add turn off the heat to my to-do list": "haiku",
+    "turn on the ceiling fan": "haiku",
+    "run the bathroom fan for 10 minutes": "haiku",
+    "the fan is making a noise": "haiku",
+    "I'm a big fan of the Lakers": "haiku",
+    "are the fans happy with the trade": "haiku",
+    "play some fan favorites": "music:play",
+    "add a fan to the shopping list": "shawn_ping",
+    "tell Kenz the fan is on": "message",
 }
 
 
@@ -237,6 +266,12 @@ class RoutingRules(unittest.TestCase):
                  for owner in AGENTS for phrase in owner.get("example_phrases", [])
                  for got in [r.keyword_label(phrase)] if got not in (None, owner["id"])]
         self.assertEqual(wrong, [], "\n" + "\n".join(wrong))
+
+    def test_without_ray_mote_a_fan_timer_is_a_timer(self):
+        r = get_router()
+        with mock.patch.object(r, "registry_agent", lambda agent_id: None):
+            self.assertEqual(classify(r, "set the fan timer for 30 minutes"), "timer")
+            self.assertEqual(classify(r, "turn on the fan"), "haiku")
 
     def test_bare_yes_needs_an_offer(self):
         r = get_router()

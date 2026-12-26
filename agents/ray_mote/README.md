@@ -4,7 +4,7 @@ Controls the Nest thermostats by voice (through Jarvis) and on Telegram.
 
 > "Set upstairs to 70" · "Make it a bit warmer downstairs" · "Set both to 69"
 > · "Turn on the AC" · "Put the house in eco mode" · "What's the thermostat
-> set to?" · "I'm cold"
+> set to?" · "I'm cold" · "Run the fan upstairs for 30 minutes"
 
 - **Limits:** Ray only sets temperatures inside a range you choose, by
   default **68–75°F** (`RAY_MOTE_MIN_F` / `RAY_MOTE_MAX_F` in `.env`). Ask for 80 and it answers "I can only
@@ -29,7 +29,37 @@ Controls the Nest thermostats by voice (through Jarvis) and on Telegram.
   call. Unusual ones ("make it toasty for movie night") are parsed by Claude
   into the same command. Either way, code decides what is sent to Nest and
   writes the reply, so the limits can't be talked around.
-- Not supported (Ray says so): schedules ("at 7pm"), the fan, other devices.
+- **Now, not later:** "turn on the heat at 7pm" or "in 10 minutes" is turned
+  down. "Turn on the heat for 2 hours" turns it on, and says that turning it
+  back is up to you.
+- Not supported (Ray says so): schedules, the fan's speed, other fans and
+  devices.
+
+## The fan
+
+> "Run the fan upstairs for 30 minutes" · "Run the fans until 9 pm" · "Turn on
+> the fan upstairs for an hour and downstairs for 20 minutes" · "Turn off the
+> fan" · "How long will the fan run?"
+
+This is the heating and cooling system's own fan: it moves the air around
+without heating or cooling it.
+
+- **For how long:** Nest only runs it on a timer, for 12 hours at most. If you
+  don't say, it's 15 minutes. "For another 20 minutes" adds to the time that's
+  left.
+- **Which thermostat:** by its name, as with the heat ("run the fan in the living
+  room"). If you don't say, Ray asks. "The fans" means all of them.
+- **Turning it off** needs no name: Ray stops whichever fan is running. "Turn
+  off the fan in 30 minutes" works too, for a fan that's running. Right after
+  "run the fan…", "turn it off" means the fan.
+- **When the system is off or in eco mode,** Nest may refuse to run the fan. Ray
+  tries, and if it's refused says what to change first.
+- **What Ray can see is the timer.** The fan also runs whenever the system heats
+  or cools, and on a schedule set in the Nest app. So the answer is "No fan
+  timer is running", with "Upstairs is heating, so you may still hear the fan"
+  when that's why.
+- **"Set the fan timer for 30 minutes"** runs the fan. "Set a timer for 30
+  minutes to turn off the fan" is an ordinary timer: it rings.
 
 ## Set up Nest access (about an hour, once)
 
@@ -66,8 +96,9 @@ Check: "Hey Jarvis, what's the thermostat set to?"
 
 Port **5007**. Thermostat phrases go straight here (a keyword shortcut, no
 routing call); "service the HVAC" and "when is the furnace filter due" still
-go to Andy Mann, and "temperature in Paris" to web search. Sensitivity tier:
-**public**: anyone in the room, guests included, can change the temperature.
+go to Andy Mann, "temperature in Paris" to web search, and "remind me to turn
+off the heat" to the to-do list. Sensitivity tier: **public**: anyone in the
+room, guests included, can change the temperature or run the fan.
 
 **Ray Mote is optional.** No Nest thermostats? Delete the `ray_mote` entry
 from `registry.json` and re-run `deploy/pi_deploy.sh`: Jarvis stops routing
