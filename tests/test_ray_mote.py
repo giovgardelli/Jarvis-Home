@@ -1,6 +1,7 @@
 """Ray Mote (Nest thermostats): what's sent to Nest, the 68–75°F limit, the
 "Upstairs or downstairs?" question, and the router passing the answer back."""
 import os
+import time
 import types
 import unittest
 
@@ -16,6 +17,9 @@ class FakeNest(types.ModuleType):
     class NestError(Exception):
         pass
 
+    class WrongMode(NestError):
+        pass
+
     def __init__(self):
         super().__init__("nest")
         self.calls = []
@@ -25,7 +29,7 @@ class FakeNest(types.ModuleType):
     def device(label, **kw):
         d = {"name": f"enterprises/p/devices/{label}", "label": label, "room": label, "online": True,
              "mode": "HEAT", "modes": ["HEAT", "COOL", "HEATCOOL", "OFF"], "eco": False, "hvac": "OFF",
-             "ambient_f": 67.0, "heat_f": 69.0, "cool_f": None}
+             "ambient_f": 67.0, "heat_f": 69.0, "cool_f": None, "fan": "OFF", "fan_until": None}
         d.update(kw)
         return d
 
@@ -39,6 +43,10 @@ class FakeNest(types.ModuleType):
 
     set_mode, set_eco, set_heat, set_cool, set_range = (
         _log("mode"), _log("eco"), _log("heat"), _log("cool"), _log("range"))
+
+    def set_fan(self, device, seconds):
+        self.calls.append(("fan", device["label"], seconds))
+        device.update(fan="ON" if seconds else "OFF", fan_until=time.time() + seconds if seconds else None)
 
 
 def load_agent(nest):
@@ -167,6 +175,25 @@ class RayMote(unittest.TestCase):
         self.assertEqual(out["status"], "unsupported")
         self.assertEqual(self.nest.calls, [])
 
+    def test_later_or_not_at_all_is_not_now(self):
+        for text in ("turn on the heat in 10 minutes", "turn off the heat upstairs in an hour",
+                     "set it to 70 after 30 minutes", "remind me to turn off the heat"):
+            out = self.say(text)
+            self.assertEqual((out["status"], out["response_text"]),
+                             ("unsupported", "I can only do that now, not later."), text)
+        for text in ("don't turn off the heat upstairs", "please don't set it to 70", "never turn on the AC"):
+            self.assertEqual(self.say(text)["response_text"], "Okay, I'll leave it as it is.", text)
+        self.assertEqual(self.nest.calls, [])
+        self.say("why don't you turn on the heat upstairs")
+        self.assertEqual(self.nest.calls, [("mode", "Upstairs", "HEAT")])
+
+    def test_for_a_while_says_it_wont_change_back(self):
+        self.assertEqual(self.say("turn on the heat upstairs for 30 minutes")["response_text"],
+                         "Upstairs is on heat. I can't change it back after 30 minutes, so tell me when.")
+        self.assertEqual(self.say("set upstairs to 72 for an hour and a half")["response_text"],
+                         "Upstairs is set to 72. I can't change it back after 1 hour and 30 minutes, so tell me when.")
+        self.assertEqual(self.nest.calls, [("mode", "Upstairs", "HEAT"), ("heat", "Upstairs", 72)])
+
     def test_every_floor_is_not_a_schedule(self):
         self.say("set every floor to 70")
         self.assertEqual(self.nest.calls, [("heat", "Upstairs", 70), ("heat", "Downstairs", 70)])
@@ -185,6 +212,8 @@ class RayMote(unittest.TestCase):
                 ("set both to 70 and downstairs to 68", [("heat", up, 70), ("heat", down, 70), ("heat", down, 68)]),
                 # the same for both
                 ("set upstairs and downstairs to 70", [("heat", up, 70), ("heat", down, 70)]),
+                ("set the heat upstairs and downstairs to 70", [("heat", up, 70), ("heat", down, 70)]),
+                ("turn the heat up upstairs and downstairs by 2", [("heat", up, 71), ("heat", down, 71)]),
                 ("turn on the heat upstairs and downstairs", [("mode", up, "HEAT"), ("mode", down, "HEAT")]),
                 # one floor, two steps
                 ("turn the heat on upstairs and set it to 70", [("mode", up, "HEAT"), ("heat", up, 70)])]:
@@ -213,7 +242,9 @@ class RayMote(unittest.TestCase):
     def test_a_question_never_changes_anything(self):
         for text in ("is upstairs at 70?", "is it too cold upstairs", "did you turn off the heat upstairs",
                      "why is upstairs at 72", "is upstairs at 70 and downstairs at 68", "tell me if upstairs is at 70",
-                     "hey, was the heat upstairs set to 72"):
+                     "hey, was the heat upstairs set to 72", "what time does the heat turn off upstairs",
+                     "do we need to turn on the heat upstairs", "should I set upstairs to 72",
+                     "who turned the heat on upstairs"):
             out = self.say(text)
             self.assertEqual((out["status"], self.nest.calls), ("status", []), text)
         for text in ("can you set upstairs to 70?", "why don't you set upstairs to 70", "see if you can get upstairs to 70",
@@ -241,6 +272,15 @@ class RayMote(unittest.TestCase):
         out = agent.process_message("make upstairs nice and toasty for movie night", "gio")
         self.assertEqual(calls[0]["extra_body"]["thinking"], {"type": "disabled"})
         self.assertEqual(out["response_text"], "I can only set between 68 and 75. Set upstairs to 75?")
+
+    def test_from_the_heat_to_the_ac_is_not_just_off(self):
+        asked = []
+        self.agent.claude_parse = lambda text, devices: (asked.append(text), self.agent._command("mode", mode="COOL"))[1]
+        for text in ("turn off the heat and turn on the AC upstairs", "turn the heat off and the AC on upstairs"):
+            self.nest.calls.clear()
+            self.say(text)
+            self.assertEqual(self.nest.calls, [("mode", "Upstairs", "COOL")], text)
+        self.assertEqual(len(asked), 2)
 
     def test_zone_aliases(self):
         self.nest.devices = [self.nest.device("Hallway"), self.nest.device("Living Room")]

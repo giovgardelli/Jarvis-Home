@@ -33,7 +33,7 @@ Telegram bot**, without the voice assistant.
 | **Will Due** | Shared to-do list with owners and due dates | Telegram, Google Sheets, Anthropic | [agents/will_due](agents/will_due/README.md) |
 | **Andy Mann** | Home maintenance schedule, warranties, contractors, weather & air-quality alerts | Telegram, Google Sheets, Anthropic (+ AirNow) | [agents/andy_mann](agents/andy_mann/README.md) |
 | **Drew Parture** | Flights from your Google Calendar: morning heads-up, delay, departure and landing alerts | Telegram, Google Calendar, AviationStack, Anthropic | [agents/drew_parture](agents/drew_parture/README.md) |
-| **Ray Mote** *(optional)* | Nest thermostats by voice: set, warmer/cooler, heat/cool/eco, what it's set to, within limits you choose | Google Nest (Device Access), Anthropic for unusual phrasing | [agents/ray_mote](agents/ray_mote/README.md) |
+| **Ray Mote** *(optional)* | Nest thermostats by voice: set, warmer/cooler, heat/cool/eco, what it's set to, within limits you choose; the fan, for as long as you say | Google Nest (Device Access), Anthropic for unusual phrasing | [agents/ray_mote](agents/ray_mote/README.md) |
 | **Miles Ahead** | Watches your booked Southwest fares and alerts you when the price drops | Telegram, Google Calendar + Sheets, SerpApi | [agents/miles_ahead](agents/miles_ahead/README.md) |
 | **Jarvis (central)** | Telegram front door to all agents, 7am morning brief with numbered tasks (reply "1 done" to tick one off), model-update check | Telegram, Anthropic, Gemini | [agents/jarvis](agents/jarvis/README.md) |
 | **Household memory** | Learns facts about your home over time (city, team, visits) to answer household questions and make vague ones specific; stored on the Pi | Anthropic (+ Gemini for web answers) | [docs/household-memory.md](docs/household-memory.md) |
@@ -96,9 +96,10 @@ replies, web questions — and how to keep more of it local is covered in
   list you were shown. An alarm rings until you say "stop", and timers without a
   name no longer replace each other. "Text Kenz I'm late" sends it. Andy warns
   of a freezing night the evening before. "Rebooked Denver Feb 3 at $120" gives
-  Miles the new price to beat. "Forget everything" asks if you're sure. Requests
-  with a password or a code in them no longer end up in the log files (older
-  files: [docs/going-local.md](docs/going-local.md)).
+  Miles the new price to beat. "Forget everything" asks if you're sure. Ray Mote
+  runs the fan of a Nest thermostat: "run the fan upstairs for 30 minutes",
+  "turn off the fan". Requests with a password or a code in them no longer end up
+  in the log files (older files: [docs/going-local.md](docs/going-local.md)).
   *Updating an older copy:* `JARVIS_SECRET` in `~/.jarvis_env` can't be blank any
   more: the agents then refuse every request. Drew's Uber links and Telegram
   voice notes are gone, and a flight that only says where to ("Flight to

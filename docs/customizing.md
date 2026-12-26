@@ -60,9 +60,10 @@ Each agent in `registry.json` has:
      `jarvis_core.voice.VOICE_INSTRUCTION` / `split_voice` to get it from the
      same Claude call; otherwise the router shortens long replies for you.
    - `status` (optional): `"not_found"` enables the "try the other list" retry;
-     `"question"` with an `answers` list ("upstairs", "downstairs") sends a short
-     reply containing one of them back to this agent; `"error"` says it
-     couldn't be done, so an overview names the agent that's missing.
+     `"question"` says it needs an answer; `"error"` says it couldn't be done, so
+     an overview names the agent that's missing.
+   - `answers` (optional): words like "upstairs", "downstairs". If the next
+     thing said is short and contains one of them, it goes back to this agent.
    - Agents with tasks (Will Due, Andy Mann) are asked two more things, best
      answered in code: `params.list_tasks` → the tasks `original_message` is
      about, as `"status": "list"` with `"tasks"`: `{"task", "due": "2026-12-25"

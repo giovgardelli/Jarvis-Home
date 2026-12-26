@@ -17,6 +17,19 @@ class Questions(unittest.TestCase):
                      "see if you can make it warmer", "check the thermostat", "how about 70 degrees"):
             self.assertFalse(is_question(text), text)
 
+    def test_every_way_to_ask(self):
+        for text in ("what time does the heat turn off", "who turned on the fan", "which fan is on",
+                     "do we need to turn on the heat", "do I need to turn the heat on", "should I pause my Denver flight",
+                     "shouldn't we turn off the heat", "would it help to turn on the fan", "will it turn off by itself",
+                     "when does the fan stop", "when's the heat coming on", "where do I turn off the heat",
+                     "how long will the fan run", "how much time is left", "how often does the fan run",
+                     "what turned the heat on"):
+            self.assertTrue(is_question(text), text)
+        for text in ("would you turn off the heat", "will you run the fan", "when I leave, turn off the heat",
+                     "what about 70 degrees", "what do you say we turn on the heat", "what if you turn it up",
+                     "how about you turn on the fan"):
+            self.assertFalse(is_question(text), text)
+
     def test_only_the_start_of_the_sentence_counts(self):
         for text in ("set a timer for 10 minutes to check if the chicken is done",
                      "turn it up so I know what he's saying", "set the heat to 70 and tell me what it is now",

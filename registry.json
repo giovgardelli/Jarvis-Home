@@ -113,7 +113,7 @@
     {
       "id": "ray_mote",
       "display_name": "Ray Mote",
-      "routing_hint": "controlling the Nest thermostats now — set or change the temperature, warmer/cooler, heat/cooling/off, eco mode, what it's set to, how warm it is inside (NOT HVAC maintenance or the weather)",
+      "routing_hint": "controlling the Nest thermostats now — set or change the temperature, warmer/cooler, heat/cooling/off, eco mode, what it's set to, how warm it is inside, and the heating and cooling system's own fan: run it for a while, turn it off, is it on (NOT a ceiling, bathroom or other fan, HVAC maintenance or the weather)",
       "access": "public",
       "endpoint": "http://127.0.0.1:5007/jarvis",
       "bot_username": "@RayMoteBot",
@@ -122,6 +122,7 @@
         "make it warmer or cooler",
         "switch heat, cooling, heat-and-cool or off",
         "eco mode on and off",
+        "run the heating and cooling fan for a while, or turn it off",
         "current temperature and set points",
         "keeps every setting inside the temperature limits you set"
       ],
@@ -130,7 +131,10 @@
         "make it a bit warmer downstairs",
         "turn on the heat",
         "what's the thermostat set to",
-        "put the house in eco mode"
+        "put the house in eco mode",
+        "run the fan upstairs for 30 minutes",
+        "turn off the fan",
+        "is the fan on"
       ]
     }
   ]

@@ -6,7 +6,10 @@ get_token.py. The API works in Celsius; everything outside this file is
 Fahrenheit. Docs: developers.google.com/nest/device-access
 """
 import os
+import re
 import time
+from datetime import datetime
+
 import requests
 
 API = "https://smartdevicemanagement.googleapis.com/v1"
@@ -14,15 +17,21 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 TRAIT = "sdm.devices.traits."
 COMMAND = "sdm.devices.commands."
 CACHE_SECONDS = 30     # status questions within this window reuse the last read
+FAN_SETTLES_SECONDS = 30       # Nest can take a moment to report a change to the fan
 
 _access_token = None
 _token_expiry = 0
 _devices = None
 _devices_at = 0
+_fan_told = {}         # device name -> (when it was told, until when the fan runs)
 
 
 class NestError(Exception):
     """A Nest call failed; str(e) is safe to say out loud."""
+
+
+class WrongMode(NestError):
+    """Nest won't do that in the mode the thermostat is in (the fan, while it's off)."""
 
 
 def f_to_c(f):
@@ -72,9 +81,29 @@ def _call(method, path, body=None):
         print(f"[Nest] {method} {path} → {resp.status_code}: {resp.text[:300]}", flush=True)
         if resp.status_code == 429:
             raise NestError("Nest says too many changes at once. Give it a minute.")
+        if "current thermostat mode" in resp.text:
+            raise WrongMode("Nest doesn't allow that in the thermostat's current mode.")
         raise NestError("I couldn't read the thermostats right now." if method == "GET"
                         else "Nest didn't accept that change.")
     return resp.json() if resp.text else {}
+
+
+def _when(timestamp):
+    """Unix time of Nest's "2026-12-23T03:22:54.123Z", or None."""
+    try:
+        return datetime.fromisoformat(re.sub(r"\.\d+", "", timestamp).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):     # none, or not a time: the thermostat still works
+        return None
+
+
+def _fan(name, trait):
+    """(timer, until) of the fan. timer: "ON", "OFF", or None when there's no fan
+    Nest can run. Off says nothing about a fan that runs with the heat, or on a
+    schedule set in the app. Just after a change it's what Nest was told."""
+    told, until = _fan_told.get(name, (0, 0))
+    if time.time() - told < FAN_SETTLES_SECONDS:
+        return ("ON", until) if until > time.time() else ("OFF", None)
+    return trait.get("timerMode"), _when(trait.get("timerTimeout"))
 
 
 def _parse(device):
@@ -86,6 +115,7 @@ def _parse(device):
     rooms = [r.get("displayName") for r in device.get("parentRelations", []) if r.get("displayName")]
     eco = t("ThermostatEco")
     setpoint = t("ThermostatTemperatureSetpoint")
+    fan, fan_until = _fan(device["name"], t("Fan"))
     return {
         "name": device["name"],
         "label": t("Info").get("customName") or (rooms[0] if rooms else "Thermostat"),
@@ -98,6 +128,8 @@ def _parse(device):
         "ambient_f": c_to_f(t("Temperature").get("ambientTemperatureCelsius")),
         "heat_f": c_to_f(setpoint.get("heatCelsius")),
         "cool_f": c_to_f(setpoint.get("coolCelsius")),
+        "fan": fan,
+        "fan_until": fan_until,
     }
 
 
@@ -138,3 +170,10 @@ def set_cool(device, f):
 def set_range(device, heat_f, cool_f):
     _command(device, "ThermostatTemperatureSetpoint.SetRange",
              {"heatCelsius": round(f_to_c(heat_f), 2), "coolCelsius": round(f_to_c(cool_f), 2)})
+
+
+def set_fan(device, seconds):
+    """Run the fan this long (12 hours at most); 0 turns it off."""
+    _command(device, "Fan.SetTimer", {"timerMode": "ON", "duration": f"{int(seconds)}s"} if seconds
+             else {"timerMode": "OFF"})
+    _fan_told[device["name"]] = (time.time(), time.time() + seconds)

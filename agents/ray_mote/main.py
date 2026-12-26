@@ -4,7 +4,7 @@ import os
 
 load_dotenv()
 
-from agent import process_message
+from agent import process_message, says_what
 from jarvis_core import household, service
 
 app = Flask(__name__)
@@ -61,7 +61,11 @@ def jarvis_handler():
 
     data = request.get_json() or {}
     speaker = data.get("speaker") or household.DEFAULT_SPEAKER
-    message = data.get("params", {}).get("original_message", data.get("intent", ""))
+    message, intent = data.get("params", {}).get("original_message"), data.get("intent") or ""
+    # "Make it 30 minutes", "downstairs too": the intent, which Claude wrote knowing
+    # the conversation, says what it's about
+    if not message or says_what(intent) and not says_what(message):
+        message = intent
     print(f"[Ray Mote] Received: {message[:80]}", flush=True)
     try:
         result = process_message(message, speaker)
