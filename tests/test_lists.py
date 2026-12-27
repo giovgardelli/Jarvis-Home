@@ -1,5 +1,6 @@
 """Will Due and Shawn Ping against an in-memory Google Sheet: what is written,
 and that a reply never claims something the sheet didn't take."""
+import json
 import os
 import types
 import unittest
@@ -11,7 +12,7 @@ from helpers import AGENTS, FakeSheet, fake_message, install_stubs, isolated_mod
 
 def load(agent, handle, sheet):
     """(agent.py, sheets.py) with the worksheet replaced and Claude's reply set
-    through agent.reply."""
+    through agent.reply: a text, or one for each time it's asked."""
     install_stubs()
     os.environ.setdefault("ANTHROPIC_API_KEY", "test")
     path = os.path.join(AGENTS, agent)
@@ -23,7 +24,7 @@ def load(agent, handle, sheet):
 
     def create(**kwargs):
         module.asked.append(kwargs["messages"][-1]["content"])
-        return fake_message(module.reply)
+        return fake_message(module.reply if isinstance(module.reply, str) else module.reply.pop(0))
     module.client = types.SimpleNamespace(messages=types.SimpleNamespace(create=create))
     return module, sheets
 
@@ -63,8 +64,8 @@ class ToDoList(unittest.TestCase):
 
     # ── what is written ──
     def test_commands_change_the_sheet(self):
-        out = self.say("I called the dentist", "Got it! ✅\nCOMPLETE_TASKS|1")
-        self.assertEqual((out["status"], out["response_text"]), ("completed", "Got it! ✅"))
+        out = self.say("I called the dentist", "COMPLETE_TASKS|1\nGot it! ✅")
+        self.assertEqual((out["status"], out["response_text"]), ("completed", "Marked Call dentist as done."))
         self.assertEqual(self.status("Call dentist"), "Done")
         self.say("undo that", "Reopened.\nREOPEN_TASK|1")
         self.assertEqual(self.status("Call dentist"), "Pending")
@@ -73,24 +74,44 @@ class ToDoList(unittest.TestCase):
 
     def test_nothing_is_claimed_that_the_sheet_didnt_take(self):
         nothing = "I couldn't find that on the list, so nothing was changed."
-        for command in ("COMPLETE_TASKS|9", "DELETE_TASK|9", "REOPEN_TASK|9", "COMPLETE_TASKS|",
-                        "SET_DUE|9|2026-12-25", "SET_DUE|1|Friday"):
+        for command in ("COMPLETE_TASKS|9", "DELETE_TASK|9", "REOPEN_TASK|9", "SET_DUE|9|2026-12-25", "SET_DUE|1|Friday"):
             out = self.say("x", f"Done! ✅\n{command}\nVOICE|All done.", voice_mode=True)
             self.assertEqual((out["status"], out["response_text"], out["voice_text"]),
                              ("not_found", nothing, None), command)
         out = self.say("x", "Both done! ✅\nCOMPLETE_TASKS|1,9")
         self.assertEqual(out["response_text"], "Marked Call dentist as done. I couldn't find the rest on the list.")
+        out = self.say("x", "COMPLETE_TASKS|2\nTASK_NOT_FOUND|moon\nBoth done! ✅\nVOICE|Both done.", voice_mode=True)
+        self.assertEqual([out["status"], out["response_text"], out["voice_text"]],
+                         ["not_found"] + ["Marked Book flights as done. I couldn't find moon on the list."] * 2)
+
+    def test_done_without_a_command_is_checked_first(self):
+        right = json.dumps({"change": True, "commands": ["COMPLETE_TASKS|1", "SET_DUE|4|2026-12-25"], "reply": ""})
+        out = self.say("dentist is done, photos can wait until Friday", ["Done! Dentist ticked off, photos moved.", right])
+        self.assertEqual((out["status"], out["response_text"]),
+                         ("moved", "Marked Call dentist as done. Sort photos is now due Friday December 25."))
+        self.assertEqual((self.status("Call dentist"), self.cells("Sort photos")["Due Date"]), ("Done", "12/25/2026"))
+        out = self.say("delete the trip", ["Deleted!"] * 2)
+        self.assertEqual((out["status"], out["response_text"]), ("error", self.agent.commands.NOTHING_CHANGED_TEXT))
+        self.assertEqual(self.status("Plan the trip"), "Pending")
+
+    def test_what_was_added_is_said_with_whose_it_is_and_when(self):
+        for line, said in (("Buy stamps|Kenz|2026-12-25|Gio", "Added Buy stamps for Kenz, due Friday December 25."),
+                           ("Clean up|shared|2026-12-23|Gio", "Added Clean up as a shared task, due tomorrow."),
+                           ("Pay the rent|gio|2026-12-22|Gio", "Added Pay the rent, due today."),
+                           ("Learn Greek|Gio|2028-01-05|Gio", "Added Learn Greek, due Wednesday January 5, 2028.")):
+            self.assertEqual(self.say("add it", f"ADD_TASK|{line}\nAdded it for Friday.")["response_text"], said)
 
     def test_a_command_without_a_sentence_is_still_answered(self):
         for reply, said in (("COMPLETE_TASKS|1", "Marked Call dentist as done."),
                             ("ADD_TASK|Buy stamps|Gio|none|Gio", "Added Buy stamps."),
-                            ("SET_DUE|4|2026-12-25", "Sort photos is now due Fri Dec 25."),
+                            ("SET_DUE|4|2026-12-25", "Sort photos is now due Friday December 25."),
                             ("SET_DUE|4|none", "Sort photos has no due date now."),
-                            ("TASK_NOT_FOUND|moon", "I couldn't find that on the list."),
-                            ("COMPLETE_TASKS|2\nVOICE|Flights are booked, then.", "Flights are booked, then."),
-                            ("SHOW_TASKS|99", self.agent.llm.NO_ANSWER_TEXT),
-                            ("", self.agent.llm.NO_ANSWER_TEXT)):
+                            ("TASK_NOT_FOUND|moon", "I couldn't find moon on the list."),
+                            ("COMPLETE_TASKS|2,3", "Marked Book flights and Plan the trip as done."),
+                            ("", self.agent.commands.NOTHING_CHANGED_TEXT)):
             self.assertEqual(self.say("x", reply)["response_text"], said)
+        for reply in ("SHOW_TASKS|99", ""):
+            self.assertEqual(self.say("what's left?", reply)["response_text"], self.agent.llm.NO_ANSWER_TEXT)
 
     def test_only_the_ids_at_the_start_of_a_command_count(self):
         self.say("x", "Done.\nCOMPLETE_TASKS|1, 3 (call 2 plumbers)")
@@ -208,9 +229,9 @@ class ToDoList(unittest.TestCase):
 
     def test_claude_is_told_which_id_a_number_is(self):
         self.chat("my tasks", "Here you go:\nSHOW_TASKS|4,6")
-        self.chat("move 2 to Friday")
+        self.chat("move 2 to Friday", "SET_DUE|4|2026-12-25")
         self.assertIn("Numbers in the message: 1 = ID 6, 2 = ID 4\n\nMessage: move 2 to Friday", self.agent.asked[-1])
-        self.say("move 2 to Friday")
+        self.say("move 2 to Friday", "Which one is that?")
         self.assertNotIn("Numbers in the message", self.agent.asked[-1], "in Jarvis's chat they're the brief's")
 
     def test_a_numbered_brief_item_is_ticked_off_by_its_exact_name(self):
@@ -254,8 +275,11 @@ class ShoppingList(unittest.TestCase):
     def test_a_command_without_a_sentence_is_still_answered(self):
         for reply, said in (("ADD_ITEM|jam", "Added jam."), ("REMOVE_ITEM|eggs\nREMOVE_NUMBERS|1", "Removed milk and eggs."),
                             ("REMOVE_ITEM|rice\nADD_ITEM|pasta", "Removed rice. Added pasta."),
-                            ("", self.agent.llm.NO_ANSWER_TEXT)):
+                            ("REMOVE_ITEM|bread\nREMOVE_ITEM|steak\nREMOVE_ITEM|jam\nREMOVE_ITEM|pasta",
+                             "Removed bread, steak, jam and pasta, so the list is empty now."),
+                            ("", self.agent.commands.NOTHING_CHANGED_TEXT)):
             self.assertEqual(self.say("x", reply)["response_text"], said)
+        self.assertEqual(self.say("what's on it?", "")["response_text"], self.agent.llm.NO_ANSWER_TEXT)
 
     def test_every_item_is_added_when_the_list_gets_long(self):
         out = self.say("add jam, salt, oil and figs",
@@ -263,14 +287,15 @@ class ShoppingList(unittest.TestCase):
                        "VOICE|Added all four.")
         self.assertEqual(self.items()[5:], ["jam", "salt", "oil", "figs"])
         self.assertEqual(self.sheet.writes, 1, "one write, however many items")
-        self.assertEqual(out["voice_text"], "Added all four. That's 9 items now. Want me to text you the list?")
+        self.assertEqual(out["voice_text"],
+                         "Added jam, salt, oil and figs. That's 9 items now. Want me to text you the list?")
         self.assertIn("• figs", out["response_text"], "what a yes sends is the list, not the question")
         out = self.say("add soap", "Added soap.\nADD_ITEM|soap\nVOICE|Added soap.")
         self.assertEqual(out["voice_text"], "Added soap.", "offered once, on reaching 7")
 
     def test_on_telegram_the_long_list_is_in_the_reply(self):
         reply = self.chat("add jam and salt", "Added both.\nADD_ITEM|jam\nADD_ITEM|salt")
-        self.assertTrue(reply.startswith("Added both.\n\n🛒 *Shopping List:*\n\n1. milk\n"), reply)
+        self.assertTrue(reply.startswith("Added jam and salt.\n\n🛒 *Shopping List:*\n\n1. milk\n"), reply)
         self.assertIn("7. salt", reply)
         self.fill("milk", "eggs", "bread", "steak", "rice")
         out = self.say("add jam and salt", "Added both.\nADD_ITEM|jam\nADD_ITEM|salt", voice=False)
@@ -308,11 +333,16 @@ class ShoppingList(unittest.TestCase):
     def test_clearing_the_list_is_one_delete(self):
         self.say("clear the list", "All clear!\nREMOVE_NUMBERS|1,2,3,4,5")
         self.assertEqual((self.items(), self.sheet.writes), ([], 1))
+        for n, said in ((12, "Removed 12 items, so the list is empty now."), (13, "Removed 12 items, and 1 is left."),
+                        (15, "Removed 12 items, and 3 are left.")):
+            self.fill(*(f"item {i}" for i in range(1, n + 1)))
+            out = self.say("x", "REMOVE_NUMBERS|" + ",".join(map(str, range(1, 13))))
+            self.assertEqual(out["voice_text"], said, "nobody listens to twelve names")
 
     def test_a_removal_that_found_nothing_says_so(self):
         out = self.say("remove the butter", "Removed the butter!\nREMOVE_ITEM|butter\nVOICE|Butter is off the list.")
         self.assertEqual((out["status"], out["response_text"], out["voice_text"]),
-                         ("not_found", "I couldn't find butter on the list.", None))
+                         ("not_found", *["I couldn't find butter on the list."] * 2))
         out = self.say("x", "Gone.\nREMOVE_NUMBERS|2, 9 (eggs)\nREMOVE_ITEM|Rice ")
         self.assertEqual(out["response_text"], "Removed eggs and rice. I couldn't find 9 on the list.")
         self.assertEqual(self.items(), ["milk", "bread", "steak"])
@@ -328,7 +358,66 @@ class ShoppingList(unittest.TestCase):
         self.assertEqual(out["voice_text"], "Added oat milk. By the way, milk was already on the list.")
         out = self.say("swap milk for soy milk", "Swapped.\nREMOVE_ITEM|milk\nREMOVE_ITEM|oat milk\nADD_ITEM|soy milk\n"
                                                  "VOICE|Swapped.")
-        self.assertEqual(out["voice_text"], "Swapped.", "the ones it replaces don't count")
+        self.assertEqual(out["voice_text"], "Removed milk and oat milk. Added soy milk.",
+                         "no warning about the ones it replaces")
+
+    # ── "Removed milk and eggs", and then both were still there ──────────────────
+    def test_removed_without_a_command_is_checked_first(self):
+        right = json.dumps({"change": True, "commands": ["REMOVE_ITEM|milk", "REMOVE_ITEM|eggs"], "reply": ""})
+        for wrong in ("Removed milk and eggs! 🛒", "Got it!\nVOICE|Milk and eggs are off the list.", "Done.", "REMOVE_ITEM|\nGone!"):
+            self.fill("milk", "eggs", "bread", "steak", "rice")
+            out = self.say("take milk and eggs off the shopping list", [wrong, right])
+            self.assertEqual(self.items(), ["bread", "steak", "rice"], wrong)
+            self.assertEqual([out["status"], out["response_text"], out["voice_text"]],
+                             ["removed"] + ["Removed milk and eggs."] * 2, wrong)
+
+    def test_a_removal_that_never_got_a_command_is_not_confirmed(self):
+        for second in ("Removed milk.", json.dumps({"change": True, "commands": [], "reply": "Milk is off the list."}),
+                       json.dumps({"change": True, "commands": [], "reply": ""}), json.dumps({"change": True, "commands": ["GET_RID|milk"], "reply": "Done!"})):
+            out = self.say("take milk off the shopping list", ["Milk is off the list.\nVOICE|Milk is off the list.", second])
+            self.assertEqual((out["status"], out["response_text"], out["voice_text"]),
+                             ("error", self.agent.commands.NOTHING_CHANGED_TEXT, None), second)
+        self.assertEqual((len(self.items()), self.sheet.writes), (5, 0))
+        out = self.say("take jam off the list", ["Jam's off the list!", json.dumps({"change": True, "commands": [], "reply": "Jam is already off the list."})], voice=False)
+        self.assertEqual(out["response_text"], "Jam is already off the list.")
+
+    def test_only_what_was_removed_is_confirmed(self):
+        out = self.say("remove milk, eggs and rice", "Removed milk, eggs and rice.\nREMOVE_ITEM|milk\nREMOVE_ITEM|rice\n"
+                                                     "VOICE|All three are off the list.")
+        self.assertEqual([out["response_text"], out["voice_text"]], ["Removed milk and rice."] * 2)
+        out = self.say("remove the eggs", "Removed the eggs!\nREMOVE_NUMBERS|2")
+        self.assertEqual((out["voice_text"], self.items()), ("Removed bread.", ["eggs", "steak"]), "the wrong one is heard")
+
+    def test_commands_written_a_little_differently_work_too(self):
+        for line in ("- REMOVE_ITEM|milk\n- REMOVE_ITEM|eggs", "REMOVE_ITEM | milk\nREMOVE_ITEM | Eggs", "REMOVE_ITEMS|milk, eggs",
+                     "REMOVE_ITEM|milk and eggs", "`REMOVE_ITEM|milk` `REMOVE_ITEM|eggs`", "REMOVE_NUMBERS|1 and 2",
+                     "REMOVE_NUMBERS|milk, eggs", "REMOVE_ITEM|1, 2", "REMOVE_ITEM: milk\nREMOVE_ITEM: eggs"):
+            self.fill("milk", "eggs", "bread", "mac and cheese")
+            out = self.say("x", f"Both gone.\n{line}")
+            self.assertEqual((self.items(), out["response_text"]),
+                             (["bread", "mac and cheese"], "Removed milk and eggs."), line)
+        self.fill("milk", "eggs", "bread", "mac and cheese")
+        self.say("x", "REMOVE_ITEMS|milk, mac and cheese, and eggs")
+        self.assertEqual(self.items(), ["bread"], "three items, not four")
+
+    def test_the_rest_of_the_answer_is_kept(self):
+        out = self.say("remove milk and tell me what's left", "REMOVE_ITEM|milk\nMilk's off! You still have eggs, bread, steak and rice.")
+        self.assertEqual(out["voice_text"], "Removed milk. You still have eggs, bread, steak and rice.")
+        out = self.say("swap jam for honey", "REMOVE_ITEM|jam\nADD_ITEM|honey\nSwapped!")
+        self.assertEqual(out["voice_text"], "Added honey. I couldn't find jam on the list.")
+        del self.sheet.rows[0]          # eggs, on a phone, a moment ago
+        for n, row in enumerate(self.sheet.rows, 1):
+            row[0] = n
+        out = self.say("remove eggs and bread", "REMOVE_ITEM|eggs\nREMOVE_ITEM|bread")
+        self.assertEqual(out["voice_text"], "Removed bread. eggs was already off the list.")
+
+    def test_a_question_is_not_asked_twice(self):
+        for text, reply in (("did you remove the milk?", "Yes, milk is off the list."), ("thanks", "No problem!"),
+                            ("read me the shopping list", "Milk and eggs are on your list."),
+                            ("remove the butter", "Butter isn't on the list.")):
+            self.agent.asked.clear()
+            self.assertTrue(self.say(text, reply, voice=False)["response_text"].startswith(reply), text)
+            self.assertEqual(len(self.agent.asked), 1, text)
 
     def test_reading_a_long_list_offers_to_text_it(self):
         out = self.say("what's on the shopping list", "You have milk, eggs, bread, steak and rice.\nVOICE|Five things.")
@@ -336,6 +425,8 @@ class ShoppingList(unittest.TestCase):
         self.assertIn("• steak", out["response_text"])
         out = self.say("what's on the shopping list", "You have milk, eggs, bread, steak and rice.", voice=False)
         self.assertEqual(out["response_text"], "You have milk, eggs, bread, steak and rice.")
+        out = self.say("take butter off the shopping list", "Butter isn't on the list.")
+        self.assertEqual(out["voice_text"] or out["response_text"], "Butter isn't on the list.", "that's not what they asked")
 
 
 if __name__ == "__main__":

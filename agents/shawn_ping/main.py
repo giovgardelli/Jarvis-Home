@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 import os
 from datetime import datetime
 from jarvis_core import service
+from jarvis_core.commands import with_commands
 from jarvis_core.config import TIMEZONE
 
 import pytz
@@ -95,11 +96,13 @@ def handle_telegram_update(update):
         return
 
     history = get_history(speaker)
+    print(f"[Shawn Ping] Received in its own chat: {text[:80]}", flush=True)
 
     try:
         result = process_message(text, sender_name, history=history, own_chat=True)
         reply = result["response_text"]
-        update_history(speaker, text, reply)
+        update_history(speaker, text, with_commands(reply, result))
+        print(f"[Shawn Ping] status={result['status']} | {reply[:80]}", flush=True)
         send_telegram(chat_id, reply)
     except Exception as e:
         import traceback
@@ -126,7 +129,7 @@ def jarvis_handler():
     try:
         result = process_message(message, sender_name, voice_mode=voice_mode, history=history)
         response_text = result["response_text"]
-        update_history(speaker, message, result.get("voice_text") or response_text)
+        update_history(speaker, message, with_commands(result.get("voice_text") or response_text, result))
         print(f"[Shawn Ping] status={result['status']} | {response_text[:80]}", flush=True)
     except Exception as e:
         import traceback

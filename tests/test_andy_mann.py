@@ -95,14 +95,18 @@ class WhatIsDue(unittest.TestCase):
         self.assertEqual((out["status"], out["response_text"]),
                          ("not_found", "Marked Water plants as completed today. "
                                        "I couldn't find Water lawn in the task library."))
-        out = self.ask("I watered the plants", "Great, marked.\nCOMPLETE_TASK|Water plants")
-        self.assertEqual((out["status"], out["response_text"]), ("completed", "Great, marked."))
+        out = self.ask("I watered the plants", "COMPLETE_TASK|Water plants\nGreat, marked both! It's next due in two weeks.")
+        self.assertEqual((out["status"], out["response_text"]),
+                         ("completed", "Marked Water plants as completed today. It's next due in two weeks."))
+        out = self.ask("I watered the plants and the moon", "COMPLETE_TASK|Water plants\nTASK_NOT_FOUND|moon\nMarked both.")
+        self.assertEqual((out["status"], out["response_text"]),
+                         ("not_found", "Marked Water plants as completed today. I couldn't find moon in the task library."))
 
     def test_a_command_without_a_sentence_is_still_answered(self):
         for reply, said in (("COMPLETE_TASK|Water plants", "Marked Water plants as completed today."),
                             ("TASK_NOT_FOUND|moon", "I couldn't find that in the task library."),
                             ("OUT_OF_SCOPE|dinner", "That's not something I track."),
-                            ("", self.agent.llm.NO_ANSWER_TEXT)):
+                            ("", self.agent.commands.NOTHING_CHANGED_TEXT)):
             self.assertEqual(self.ask("x", reply)["response_text"], said)
 
     def test_the_prompt_doesnt_let_claude_claim_an_addition(self):

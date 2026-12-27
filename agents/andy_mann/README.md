@@ -61,13 +61,16 @@ from the sheet, without a Claude call (`list_tasks`). Sensitivity tier:
 
 **Ticking off from the morning brief** ("1 done"): Jarvis sends the exact task
 name (`complete_tasks`), and Andy marks it in the sheet directly — no Claude
-call. Free-form completions ("I cleaned the gutters") still go through Claude,
-which can only confirm what the sheet actually took: if the update fails, the
-reply says nothing was marked.
+call. Free-form completions ("I cleaned the gutters") still go through Claude, but
+"Marked X as completed today" is written by the code, from what the sheet took:
+if Claude says so without the command for it, or the update fails, the reply
+says that nothing was marked.
 
 **Conversation history** (last 3 exchanges, used for follow-ups) starts fresh
 each day: it carries no dates, so yesterday's "marked X as done" would read as
-current. The sheet is the truth about what's done.
+current. Claude sees its earlier replies with their commands: without them they
+would teach it that the words are enough. The sheet is the truth about what's
+done.
 
 ## Files
 

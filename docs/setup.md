@@ -191,6 +191,20 @@ sudo mkdir -p /var/log/journal && sudo systemctl restart systemd-journald
 Until then, read a service's logs with
 `journalctl _SYSTEMD_USER_UNIT=jarvis.service` (or `jarvis-<name>.service`).
 
+**Jarvis said something that wasn't true?** Before you restart the Pi, get the
+lines about it. For the shopping list (`shawn_ping`):
+
+```bash
+journalctl _SYSTEMD_USER_UNIT=jarvis.service _SYSTEMD_USER_UNIT=jarvis-jarvis.service _SYSTEMD_USER_UNIT=jarvis-shawn_ping.service --since "3 days ago" --no-pager --no-hostname | grep -vE "TIMER|VoiceID|HTTP/1" | grep -iE -A3 "shawn|claude|shopping|remov|\blist\b" | tail -n 150
+```
+
+`[Shawn Ping] Received` is the request, `[Claude] Commands` what Claude asked to
+change (`No command for a change`: it only said so), `[Cache] Shawn Ping: 6 rows`
+the sheet, read again after a change, and `status=` what the person was told. The
+lines hold what people said around that time: read them before you share them, and
+not on a public page. The Google Sheet's **File → Version history** shows what
+changed, and when.
+
 ## Troubleshooting
 
 | Symptom | Look at |

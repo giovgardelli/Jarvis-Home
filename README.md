@@ -76,7 +76,7 @@ replies, web questions — and how to keep more of it local is covered in
 | Path | What it is |
 |---|---|
 | `jarvis-pi.py` | Voice loop |
-| `jarvis_core/` | Shared code: router, agent registry, household, Telegram poller and sender (`service.py`), Google auth, the hour-old copy of each Google Sheet (`sheet_cache.py`), task lists in writing and out loud (`task_list.py`), reading flights from the calendar (`flight_calendar.py`), state, config |
+| `jarvis_core/` | Shared code: router, agent registry, household, Telegram poller and sender (`service.py`), Google auth, the hour-old copy of each Google Sheet (`sheet_cache.py`), task lists in writing and out loud (`task_list.py`), what Claude asks to change in a list, and saying what was changed (`commands.py`), reading flights from the calendar (`flight_calendar.py`), state, config |
 | `registry.json` | The agents: endpoints, routing hints, sensitivity tier |
 | `household.json` | Who lives here: names and spellings speech-to-text might produce |
 | `agents/<name>/` | One agent per folder, each a small Flask app + Telegram bot (`pi_run.py`) |
@@ -89,8 +89,9 @@ replies, web questions — and how to keep more of it local is covered in
 ## Recent changes
 
 - **Dec 2026** — A full review. Jarvis no longer says something is done when it
-  isn't: cancelled flights aren't "on time", a list or calendar that can't be
-  read isn't "nothing due", and a price check really checks. Asking whether
+  isn't: "Removed milk and eggs" is said only once they're off the sheet,
+  cancelled flights aren't "on time", a list or calendar that can't be read
+  isn't "nothing due", and a price check really checks. Asking whether
   something was done never does it. New: to-dos have real due dates ("by
   Friday", "move it to next week"), and "2 done" means the second task on the
   list you were shown. An alarm rings until you say "stop", and timers without a

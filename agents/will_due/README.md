@@ -18,7 +18,10 @@ off since. If it hasn't shown you one, it asks which task you mean. (In
 Jarvis's chat, numbers are the morning brief's.)
 
 Saying "I bought the shoes" marks the matching task done. If a task isn't on
-the list, the reply says so and nothing changes.
+the list, the reply says so and nothing changes. What was added, done, moved or
+deleted is said from what the sheet took, never from Claude's own words, with
+whose it is and the day ("Added Buy stamps for Kenz, due Friday December 25"):
+if it heard you wrong, you notice right away.
 
 ## Use it on its own (Telegram bot)
 
