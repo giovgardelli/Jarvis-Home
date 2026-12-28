@@ -1,7 +1,8 @@
 import calendar
 import os
 from jarvis_core.config import today
-from jarvis_core import llm, task_list
+from jarvis_core import commands, llm, task_list
+from jarvis_core.commands import join
 from jarvis_core.task_list import parse_date
 import anthropic
 from datetime import date, timedelta
@@ -13,7 +14,7 @@ SYSTEM_PROMPT = """You are Andy Mann, a home maintenance assistant for Gio and K
 
 CRITICAL — READ FIRST:
 - NEVER ask follow-up questions when completing or adding tasks. No questions about frequency, reminders, categories, or systems.
-- If a user says they completed a task that exists in the task library → emit COMPLETE_TASK command and confirm in one sentence.
+- If a user says they completed a task that exists in the task library → emit the COMPLETE_TASK command. Only the command marks it done. Don't confirm in your own words: the user is told what was marked, once it is.
 - If the task does NOT exist in the task library → emit TASK_NOT_FOUND command and say briefly you couldn't find it. Do NOT offer to add it, do NOT ask about recurrence.
 
 You manage home maintenance for their house: the task library (recurring
@@ -29,7 +30,7 @@ SCOPE:
   sentence that it has to be typed into the home maintenance Google Sheet
   (a one-off reminder can go on the to-do list). Never say it was added.
 
-COMMANDS (include at END of response, never show to user):
+COMMANDS (one per line, at the START of your reply; the user never sees them):
 COMPLETE_TASK|exact task name from library
 TASK_NOT_FOUND|searched task name
 OUT_OF_SCOPE|topic
@@ -39,7 +40,7 @@ COMPLETION:
   "I replaced X" → find the matching task in the library (match flexibly:
   ignore case, small wording differences) and emit COMPLETE_TASK with the
   EXACT task name as it appears in the library.
-- Confirm naturally: "Great — marked [task] as completed today."
+- After the command, write a sentence only if there's something else to say.
 - The TASK LIBRARY above is the only truth about what has been done. Earlier
   messages in this conversation can be out of date: never refuse to complete
   a task because of them. Always emit COMPLETE_TASK when asked — marking a
@@ -56,7 +57,6 @@ ANSWERING QUESTIONS:
 
 GENERAL RULES:
 - Keep responses short — this is a chat interface
-- Never show command lines in your response
 - Be friendly and practical"""
 
 
@@ -125,23 +125,24 @@ def _build_context():
     return "\n".join(lines)
 
 
-from jarvis_core.voice import VOICE_INSTRUCTION, split_voice  # noqa: E402
+from jarvis_core.voice import VOICE_INSTRUCTION  # noqa: E402
 
 
 def complete_tasks(names):
     """Mark these exact task-library names done today. Called with the names
     from Claude's COMPLETE_TASK lines, or without a Claude call when Jarvis
     already knows them (a numbered task from the morning brief: "1 done")."""
+    names = list(dict.fromkeys(names))
     done = [n for n in names if update_last_completed(n)]
     missing = [n for n in names if n not in done]
     parts = []
     if done:
-        parts.append(f"Marked {', '.join(done)} as completed today.")
+        parts.append(f"Marked {join(done)} as completed today.")
     if missing:
-        parts.append(f"I couldn't find {', '.join(missing)} in the task library"
+        parts.append(f"I couldn't find {join(missing)} in the task library"
                      + ("." if done else ", so nothing was marked done."))
-    return {"response_text": " ".join(parts), "voice_text": None,
-            "status": "not_found" if missing else "completed"}
+    return {"response_text": " ".join(parts), "voice_text": None, "status": "not_found" if missing else "completed",
+            "commands": [("COMPLETE_TASK", n) for n in names]}
 
 
 def chat(text, history=None, speaker="gio", voice_mode=False):
@@ -149,9 +150,11 @@ def chat(text, history=None, speaker="gio", voice_mode=False):
     Returns the v1 structured contract:
     {
       "response_text": str,
-      "status": "completed" | "not_found" | "out_of_scope" | "chat",
+      "status": "completed" | "not_found" | "out_of_scope" | "chat" | "error",
+      "commands": [...]     # Claude's, for the conversation it sees next time
     }
-    Status is derived from the commands the code actually executed.
+    What was marked done, and the status, come from what the sheet took: never
+    from what Claude says about it.
     """
     if history is None:
         history = []
@@ -165,46 +168,34 @@ def chat(text, history=None, speaker="gio", voice_mode=False):
                    + (VOICE_INSTRUCTION if voice_mode else "")
     })
 
-    response = client.messages.create(
+    found, words, voice_text = commands.ask(
+        client, text, ("COMPLETE_TASK",), says_no=("TASK_NOT_FOUND", "OUT_OF_SCOPE"),
         model=os.environ.get("ANTHROPIC_MODEL") or llm.MODEL,
         max_tokens=650,
         extra_body=llm.fast(),
         system=SYSTEM_PROMPT,
         messages=messages
     )
-    reply, voice_text = split_voice(llm.text(response))
+    if words == commands.NOTHING_CHANGED_TEXT:
+        return {"response_text": words, "voice_text": None, "status": "error"}
 
-    # Parse and execute commands — derive status from what actually ran
-    status = "chat"
-    completed = []      # COMPLETE_TASK names
-    lines = reply.split("\n")
-    for line in lines:
-        line = line.strip()
-        if line.startswith("COMPLETE_TASK|"):
-            completed.append(line.split("|")[1].strip())
-        elif line.startswith("TASK_NOT_FOUND|"):
-            status = "not_found"
-        elif line.startswith("OUT_OF_SCOPE|"):
-            status = "out_of_scope"
+    names = {command: [rest.split("|")[0].strip() for c, rest in found if c == command] for command, _ in found}
+    status = "not_found" if "TASK_NOT_FOUND" in names else "out_of_scope" if "OUT_OF_SCOPE" in names else "chat"
 
-    clean_reply = "\n".join([
-        l for l in lines
-        if not l.strip().startswith("COMPLETE_TASK|")
-        and not l.strip().startswith("TASK_NOT_FOUND|")
-        and not l.strip().startswith("OUT_OF_SCOPE|")
-    ]).strip()
-
-    # Claude wrote "marked X as done" before the sheet was updated: never let
-    # that stand when the update didn't happen (it would also sit in the
-    # conversation history and make a later "mark X done" look like a repeat)
-    if completed:
-        result = complete_tasks(completed)
-        status = result["status"]
+    # What was marked done is said by the code: a "marked it" that never reached
+    # the sheet would also sit in the conversation, and make a later "mark X
+    # done" look like a repeat
+    if "COMPLETE_TASK" in names:
+        result = complete_tasks(names["COMPLETE_TASK"])
         if status == "not_found":
-            clean_reply, voice_text = result["response_text"], None
-        clean_reply = clean_reply or voice_text or result["response_text"]
-    if not clean_reply:      # Claude wrote the command and no sentence
-        clean_reply = voice_text or {"not_found": "I couldn't find that in the task library.",
-                                     "out_of_scope": "That's not something I track."}.get(status, llm.NO_ANSWER_TEXT)
+            result["response_text"] += f" I couldn't find {join(names['TASK_NOT_FOUND'])} in the task library."
+        elif result["status"] == "completed":
+            done = [result["response_text"].rstrip(".")]
+            return {**result, "response_text": commands.tell(done, words),
+                    "voice_text": commands.tell(done, voice_text or words) if voice_mode else None}
+        return {**result, "status": "not_found"}
 
-    return {"response_text": clean_reply, "voice_text": voice_text, "status": status}
+    if not words:      # Claude wrote the command and no sentence
+        words = voice_text or {"not_found": "I couldn't find that in the task library.",
+                               "out_of_scope": "That's not something I track."}.get(status, llm.NO_ANSWER_TEXT)
+    return {"response_text": words, "voice_text": voice_text if voice_mode else None, "status": status}

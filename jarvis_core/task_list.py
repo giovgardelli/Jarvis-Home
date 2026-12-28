@@ -74,6 +74,14 @@ def when(task):
     return f"overdue since {day}" if days < 0 else day
 
 
+def day_in_words(day):
+    """The same in a sentence, also a spoken one: "today", "Friday December 25"."""
+    days = (day - today()).days
+    if days in (0, 1):
+        return ("today", "tomorrow")[days]
+    return day.strftime("%A %B %-d" if abs(days) < 300 else "%A %B %-d, %Y")
+
+
 def _heading(task):
     days = days_left(task)
     return ("No date" if days is None else "Overdue" if days < 0 else "Today" if days == 0

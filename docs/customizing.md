@@ -64,6 +64,12 @@ Each agent in `registry.json` has:
      an overview names the agent that's missing.
    - `answers` (optional): words like "upstairs", "downstairs". If the next
      thing said is short and contains one of them, it goes back to this agent.
+   - An empty `response_text` is told as "gave no answer", never as "Done".
+   - An agent that lets Claude change something: Claude writes command lines
+     ("REMOVE_ITEM|milk") and your code runs them. Ask with
+     `jarvis_core.commands.ask()`, let `tell()` say what was really done, and
+     keep the commands in the conversation (`with_commands()`). Claude does write
+     "Removed milk and eggs" without a command at times: never pass that on.
    - Agents with tasks (Will Due, Andy Mann) are asked two more things, best
      answered in code: `params.list_tasks` → the tasks `original_message` is
      about, as `"status": "list"` with `"tasks"`: `{"task", "due": "2026-12-25"

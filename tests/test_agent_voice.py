@@ -27,11 +27,13 @@ class WillDueVoice(unittest.TestCase):
                                 "VOICE|Done, I added booking flights to your list.")
         agent.client = types.SimpleNamespace(messages=types.SimpleNamespace(create=create))
 
+        agent.task_list.today, saved = (lambda: date(2026, 12, 22)), agent.task_list.today
+        self.addCleanup(setattr, agent.task_list, "today", saved)
         r = agent.process_message("add book flights this week", "Gio", voice_mode=True)
         self.assertIn("VOICE|", seen["msg"])
-        self.assertEqual(r["response_text"], "Added *Book flights*! ✅")
-        self.assertEqual(r["voice_text"], "Done, I added booking flights to your list.")
         self.assertEqual(added, [("Book flights", "Gio", date(2026, 12, 27), "Gio")])
+        for text in (r["response_text"], r["voice_text"]):
+            self.assertEqual(text, "Added Book flights, due Sunday December 27.", "what was written, not Claude's words")
 
         agent.process_message("add book flights this week", "Gio")
         self.assertNotIn("VOICE|", seen["msg"], "Telegram requests don't ask for a voice line")

@@ -58,13 +58,17 @@ request
   know when I land" is turned down. The reply repeats what was sent. By voice
   the sender isn't known, and isn't guessed: "Message from home". Claude's own
   replies may never claim that something was sent, booked or switched on.
+- **Follow-ups to a change** ("remove the bread too") belong to the agent that
+  keeps the list. If the router answers one itself after all, "I've taken it off"
+  or a mere "Right away" isn't passed on: nobody did anything. The reply is then
+  "that didn't go through, so nothing has changed".
 - **Household memory:** facts that match the request (and only those) are
   added to Haiku's prompt, and facts marked safe for search are given to
   Gemini to make vague questions specific — see
   [household-memory.md](household-memory.md).
-- **Honest failures:** if routing fails, the reply says so — it never answers
-  "done" for something that didn't happen. An overview that is missing an
-  agent's part says which one.
+- **Honest failures:** if routing fails, or an agent sends back an empty answer,
+  the reply says so — it never answers "done" for something that didn't happen.
+  An overview that is missing an agent's part says which one.
 
 ## Who's asking, and are they allowed?
 

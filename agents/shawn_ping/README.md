@@ -12,6 +12,11 @@ milk*. Same thing?"). When the list reaches 7 items it adds the whole list to
 its reply or, by voice, offers to text it. Asked to remove something that isn't
 there, it says so.
 
+"Removed milk and eggs" comes from the sheet, not from the AI: it names what was
+really taken off. If Claude says something was done but gave no instruction for
+it, it's asked again (about a second slower), and if that doesn't help you hear
+that nothing has changed.
+
 A number means the list *you* last saw in this bot's chat today, even if the
 other person has taken something off since. (In Jarvis's chat, numbers are the
 morning brief's, so there the list comes without them.)

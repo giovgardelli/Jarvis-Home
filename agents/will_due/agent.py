@@ -5,9 +5,10 @@ from datetime import timedelta
 
 import anthropic
 import sheets
-from jarvis_core import household, llm, task_list
+from jarvis_core import commands, household, llm, task_list
+from jarvis_core.commands import join
 from jarvis_core.config import today
-from jarvis_core.voice import VOICE_INSTRUCTION, split_voice
+from jarvis_core.voice import VOICE_INSTRUCTION
 
 client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
@@ -16,7 +17,8 @@ SYSTEM_PROMPT = """You are Will Due, a shared to-do list assistant for Gio and K
 CRITICAL — READ FIRST:
 - When adding tasks: ADD IMMEDIATELY. NEVER ask about categories, business/personal/administrative classifications, frequency, reminders, or any other fields. These do not exist.
 - The ONLY fields are: task name, owner, due date. Infer all three and add.
-- One confirmation sentence maximum. Nothing else.
+- Only a command changes the list. To add, complete, move, delete or reopen a task, write its command. Go by the tasks in the message: earlier replies can be out of date.
+- Don't confirm in your own words: the user is told what was added, done, moved, deleted or reopened, once it's done. After the commands, write a sentence only if there's something else to say.
 
 You manage a shared task list. Each task has an owner (Gio, Kenz, or Shared) and, if it matters when it's done, a due date.
 
@@ -35,7 +37,7 @@ DUE DATES (take them from the calendar in the message):
 - "soon" → a week from today; "the next couple of weeks" → two weeks from today
 - "whenever", "no rush", "eventually", or nothing said about when → none
 
-COMMANDS (include at END of response, never show to user):
+COMMANDS (one per line, at the START of your reply; the user never sees them):
 ADD_TASK|task name|owner|YYYY-MM-DD or none|added_by
 SET_DUE|id|YYYY-MM-DD or none
 COMPLETE_TASKS|1,2,3
@@ -61,11 +63,10 @@ SHOWING TASKS:
 - If nothing fits, say so without SHOW_TASKS. A question about one task ("when is the dentist due?") only needs a sentence.
 
 CHANGES:
-- When a user says "I bought X", "I got X", "I did X", "I finished X", "I picked up X" → mark matching task done using COMPLETE_TASKS with its ID. Confirm naturally e.g. "Got it, marked Veja shoes as done."
+- When a user says "I bought X", "I got X", "I did X", "I finished X", "I picked up X" → mark matching task done using COMPLETE_TASKS with its ID.
 - Match tasks flexibly: ignore case, small wording differences, plural/singular.
 - "Move X to Friday", "X can wait until next month" → SET_DUE
 - If user asks to undo, reopen, or unmark a task → use REOPEN_TASK with the task ID
-- Always confirm what was completed, moved or reopened
 
 NUMBERS:
 - The sender never sees the IDs. A number in the message ("move 2 to Friday") means the numbered list they were last shown: the message says which ID each number is. If it doesn't, ask which task they mean.
@@ -73,11 +74,10 @@ NUMBERS:
 CONTEXT AND MEMORY:
 - Use conversation history to resolve pronouns: "them", "it", "that one", "those"
 - ONLY use history from THIS conversation. Ignore anything that seems unrelated to the current topic.
-- If the user says "that's what I meant" or "yes" → confirm the most recent action, do not reference old tasks.
+- "Yes" or "that's what I meant" is about your most recent message, not about older tasks. If that proposed something, do it now, with its command.
 
 GENERAL RULES:
 - Keep responses short and conversational
-- Never show command lines in response
 - Be friendly and encouraging
 - Never ask clarifying questions when adding tasks"""
 
@@ -138,7 +138,8 @@ def complete_tasks(names, sender_name):
         # On both lists? Then the sender's own, not the other's
         ids += [t["id"] for t in _owned_by(same, sender_name, "Shared") + same][:1]
     done = sheets.complete(ids) if ids else []
-    return _outcome([f"Marked {name} as done" for name in done], len(done) < len(names), "completed")
+    return {**_outcome([f"Marked {join(done)} as done"] if done else [], len(done) < len(names), "completed"),
+            "commands": [("COMPLETE_TASKS", ",".join(map(str, ids)))] if ids else []}
 
 
 def _show(tasks, sender_name, own_chat):
@@ -153,8 +154,10 @@ def _tick_off(numbers, sender_name):
     """ "2" or "mark 2 and 3 done", in this bot's own chat."""
     seen = shown.get(sender_name, [])
     if 0 < numbers[0] and numbers[-1] <= len(seen):
-        done = sheets.complete([seen[n - 1] for n in numbers])
-        return _outcome([f"✅ Done: {', '.join(done)}"] if done else [], len(done) < len(numbers), "completed")
+        ids = [seen[n - 1] for n in numbers]
+        done = sheets.complete(ids)
+        return {**_outcome([f"✅ Done: {', '.join(done)}"] if done else [], len(done) < len(numbers), "completed"),
+                "commands": [("COMPLETE_TASKS", ",".join(map(str, ids)))]}
     # Never guess which list a number is from
     tasks = _owned_by(_pending(), sender_name, "Shared")
     text = ("Which ones do you mean? Send me the numbers from this list:\n\n" + _show(tasks, sender_name, True)
@@ -207,38 +210,46 @@ def _date(field):
     return task_list.parse_date(found.group()) if found else None
 
 
-COMMANDS = ("ADD_TASK|", "SET_DUE|", "COMPLETE_TASKS|", "DELETE_TASK|", "REOPEN_TASK|", "SHOW_TASKS|", "TASK_NOT_FOUND|")
+CHANGES = ("ADD_TASK", "SET_DUE", "COMPLETE_TASKS", "DELETE_TASK", "REOPEN_TASK")
 
 
-def _carry_out(lines, sender_name):
-    """Run the commands Claude wrote. Returns (status, what was done, whether
-    something it announced couldn't be, the IDs of the tasks to show)."""
-    status, done, missed, show = "chat", [], False, []
-    for line in lines:
-        command, _, rest = line.strip().partition("|")
+def _added(task, owner, due, sender_name):
+    """What was written, so a misheard name or day is noticed right away."""
+    whose = {sender_name.lower(): "", "shared": " as a shared task"}.get(owner.lower(), f" for {owner}")
+    return f"Added {task}{whose}" + (f", due {task_list.day_in_words(due)}" if due else "")
+
+
+def _carry_out(found, sender_name):
+    """Run Claude's commands. Returns (status, what was done, whether something
+    couldn't be, the IDs of the tasks to show, what isn't on the list)."""
+    status, done, missed, show, lost = "chat", [], False, [], []
+    for command, rest in found:
         ids, due = _ids(rest), _date(rest)
         if command == "ADD_TASK":
             task, owner, _, added_by = ([f.strip() for f in rest.split("|")] + [""] * 4)[:4]
             if task:
                 sheets.add(task, owner or sender_name, due, added_by or sender_name)
                 status = "added"
-                done.append(f"Added {task}")
-        elif command in ("SET_DUE", "COMPLETE_TASKS", "DELETE_TASK", "REOPEN_TASK"):
+                done.append(_added(task, owner or sender_name, due, sender_name))
+            missed = missed or not task
+        elif command in CHANGES:
             if command == "SET_DUE":
-                status, words = "moved", "{} is now due " + due.strftime("%a %b %-d") if due else "{} has no due date now"
-                found = sheets.set_due(ids, due) if ids and (due or "none" in rest.lower()) else []
+                status, words = "moved", ("{} is now due " + task_list.day_in_words(due) if due
+                                          else "{} has no due date now")
+                names = sheets.set_due(ids, due) if ids and (due or "none" in rest.lower()) else []
             else:
                 status, words, change = {"COMPLETE_TASKS": ("completed", "Marked {} as done", sheets.complete),
                                          "DELETE_TASK": ("deleted", "Removed {}", sheets.delete),
                                          "REOPEN_TASK": ("reopened", "Reopened {}", sheets.reopen)}[command]
-                found = change(ids) if ids else []
-            done += [words.format(name) for name in found]
-            missed = missed or len(found) < max(len(set(ids)), 1)
+                names = change(ids) if ids else []
+            done += [words.format(join(names))] if names else []
+            missed = missed or len(names) < max(len(set(ids)), 1)
         elif command == "SHOW_TASKS":
             show += ids
         elif command == "TASK_NOT_FOUND":
             status = "not_found"
-    return status, done, missed, show
+            lost.append(rest)
+    return status, done, missed, show, lost
 
 
 def process_message(text, sender_name, history=None, voice_mode=False, own_chat=False):
@@ -247,42 +258,46 @@ def process_message(text, sender_name, history=None, voice_mode=False, own_chat=
     {
       "response_text": str,
       "voice_text": str|None,    # what is spoken, in voice mode
-      "status": "added"|"moved"|"completed"|"reopened"|"deleted"|"list"|"not_found"|"chat",
+      "status": "added"|"moved"|"completed"|"reopened"|"deleted"|"list"|"not_found"|"chat"|"error",
       "tasks": [...],            # the ones shown, when status == "list"
+      "commands": [...],         # Claude's, for the conversation it sees next time
     }
-    Status is derived from the commands the code actually executed —
-    never from LLM self-reporting.
+    What was changed, and the status, come from what the sheet took: never from
+    what Claude says about it.
     own_chat: this bot's own Telegram chat, where lists are numbered.
     """
     numbers = task_list.done_numbers(text) if own_chat else None
     if numbers:
         return _tick_off(numbers, sender_name)
 
-    response = client.messages.create(
+    found, words, voice_text = commands.ask(
+        client, text, CHANGES, says_no=("TASK_NOT_FOUND",), others=("SHOW_TASKS",),
         model=os.environ.get("ANTHROPIC_MODEL") or llm.MODEL,
-        max_tokens=650,
+        max_tokens=1000,
         extra_body=llm.fast(),
         system=SYSTEM_PROMPT,
         messages=[*(history or []), {"role": "user", "content": _prompt(text, sender_name, own_chat)
                                      + (VOICE_INSTRUCTION if voice_mode else "")}]
     )
-    reply, voice_text = split_voice(llm.text(response))
-    lines = reply.split("\n")
-    status, changes, missed, show = _carry_out(lines, sender_name)
+    if words == commands.NOTHING_CHANGED_TEXT:
+        return {"response_text": words, "voice_text": None, "status": "error", "tasks": []}
 
-    # Claude wrote "done!" before the sheet was asked: don't let that stand
-    # when a task wasn't there
+    status, changes, missed, show, lost = _carry_out(found, sender_name)
+    ran = [c for c in found if c[0] in CHANGES]
     if missed:
-        return _outcome(changes, missed, status)
+        return {**_outcome(changes, missed, status), "commands": ran}
 
-    clean_reply = "\n".join(l for l in lines if not l.strip().startswith(COMMANDS)).strip()
     tasks = [t for t in _pending() if t["id"] in show]       # as they are after any change
-    if not clean_reply and not tasks:      # Claude wrote the command and no sentence
-        clean_reply = voice_text or (f"{'. '.join(changes)}." if changes
-                                     else "I couldn't find that on the list." if status == "not_found"
-                                     else llm.NO_ANSWER_TEXT)
+    if lost and (changes or not words):
+        words, voice_text = f"I couldn't find {join(lost)} on the list.", None
+    if changes:         # Claude wrote its words before anything was done
+        voice_text = commands.tell(changes, voice_text or words) if voice_text or not tasks else None
+        words = commands.tell(changes, words)
+    if not words and not tasks:
+        words = voice_text or llm.NO_ANSWER_TEXT
     if tasks:
         status = "list" if status == "chat" else status
-        clean_reply = f"{clean_reply}\n\n{_show(tasks, sender_name, own_chat)}".strip()
+        words = f"{words}\n\n{_show(tasks, sender_name, own_chat)}".strip()
 
-    return {"response_text": clean_reply, "voice_text": voice_text, "status": status, "tasks": tasks}
+    return {"response_text": words, "voice_text": voice_text if voice_mode else None, "status": status, "tasks": tasks,
+            "commands": ran}

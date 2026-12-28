@@ -31,6 +31,10 @@ See README.md for the architecture and docs/ for guides.
   brief's; in an agent's own chat a number means the list that person last saw.
 - An agent that couldn't do something returns `status: "error"` and says so;
   it never reports a change the sheet, Nest or Telegram didn't accept.
+- Claude's words are never proof of a change: it does write "Removed milk"
+  without the command for it. An agent that lets Claude change something asks
+  through `jarvis_core/commands.py` (`ask()`), says what was done with `tell()`,
+  and stores replies in its conversation with `with_commands()`.
 - Runtime paths come from `jarvis_core/config.py` (`JARVIS_HOME`, default ~).
 - Docs live in `README.md`, `docs/` and each `agents/<name>/README.md` — keep
   them in step with behaviour changes.

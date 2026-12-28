@@ -35,7 +35,7 @@ from functools import lru_cache
 import pytz
 from concurrent.futures import ThreadPoolExecutor
 
-from jarvis_core import household, llm, memory, service, state, task_list
+from jarvis_core import commands, household, llm, memory, service, state, task_list
 from jarvis_core.config import TIMEZONE, home_path
 from jarvis_core.intent_classifier import AutoRetraining, training_examples
 from jarvis_core.questions import is_question
@@ -1006,7 +1006,8 @@ def dispatch(agent_id, intent, params, speaker, voice_mode=True, chat_id=0):
         resp.raise_for_status()
         data = resp.json()
         return {
-            "response_text": data.get("response_text") or data.get("voice_text") or "Done.",
+            "response_text": (data.get("response_text") or data.get("voice_text")
+                              or f"{name} gave no answer, so I can't tell whether that worked."),
             # spoken version written by the agent in the same call (voice mode)
             "voice_text": data.get("voice_text"),
             "status": data.get("status", "unknown"),
@@ -1138,8 +1139,8 @@ def _build_routing_prompt(text, speaker, history, voice_mode=False, task_hint=No
         + ("If agent is 'jarvis', write direct_response as one or two natural spoken sentences — no markdown. "
            + NO_COURTESY_QUESTION + "\n"
            if voice_mode else "") +
-        "direct_response is only words: never say in it that you sent, booked, set, changed, erased or switched "
-        "on something. If no agent can do what they ask, say that you can't. You can text "
+        "direct_response is only words: never say in it that you sent, booked, set, added, removed, changed, erased, "
+        "marked done or switched on something. If no agent can do what they ask, say that you can't. You can text "
         + household.everyone() + ", but only right away, and only when the request starts with it: \"text\", the "
         "name, the message.\n"
         "IMPORTANT: will_due is for ALL personal tasks and to-dos. andy_mann is ONLY for home maintenance tasks.\n"
@@ -1773,7 +1774,12 @@ def route(text, speaker, history=None, last_full=None, voice_mode=True,
             return {"response_text": response_text, "full_response": response_text, "force_text": False}
 
         if agent_id in ("none", "null", "", None, "jarvis"):
-            return {"response_text": direct or "Understood.", "full_response": direct, "force_text": False}
+            # Only words: nothing was done, so they mustn't say that it was
+            if not direct or commands.pretends(direct, text):
+                print(f"[Router] No agent was asked, yet the answer is {direct!r}: not said", flush=True)
+                return {"response_text": commands.NOTHING_CHANGED_TEXT if direct else llm.NO_ANSWER_TEXT,
+                        "full_response": None, "force_text": False}
+            return {"response_text": direct, "full_response": direct, "force_text": False}
 
         blocked = _gate(access(agent_id), voice_status)
         if blocked:

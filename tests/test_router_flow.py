@@ -4,6 +4,7 @@ import time
 import types
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 from helpers import fake_message, install_stubs
 from router_under_test import get_router
@@ -83,6 +84,26 @@ class RouteFlow(RouteFlowBase):
     def test_small_talk_gets_haikus_reply(self):
         self.use(FakeClaude(route={"agent": "jarvis", "intent": "greet", "params": {}, "direct_response": "Good evening, Gio."}))
         self.assertEqual(self.r.route("hey how are you doing", "gio")["response_text"], "Good evening, Gio.")
+
+    def test_its_own_answers_never_say_it_was_done(self):
+        def answer(text, direct):
+            self.use(FakeClaude(route={"agent": "jarvis", "intent": "x", "direct_response": direct}))
+            return self.r.route(text, "gio")["response_text"]
+        nothing = self.r.commands.NOTHING_CHANGED_TEXT
+        for text, direct in (("remove the bread too", "I've taken the bread off as well."),
+                             ("and also add jam", "Right away, sir."), ("get rid of both", "Both are off the list.")):
+            self.assertEqual(answer(text, direct), nothing, direct)
+        self.assertEqual(answer("those as well", None), self.r.llm.NO_ANSWER_TEXT, "nor \"Understood.\"")
+        for text, direct in (("I'm home", "Great, welcome back."), ("add a second oven", "I can't do that, I'm afraid."),
+                             ("did you remove the bread?", "The bread is off the list.")):
+            self.assertEqual(answer(text, direct), direct)
+
+    def test_an_agent_that_says_nothing_didnt_say_it_worked(self):
+        self.r.dispatch = self._saved[1]
+        reply = types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"response_text": "", "status": "completed"})
+        with mock.patch.object(self.r.requests, "post", lambda *a, **k: reply):
+            self.assertEqual(self.r.dispatch("will_due", "x", {}, "gio")["response_text"],
+                             "Will Due gave no answer, so I can't tell whether that worked.")
 
     def test_overheard_speech_gets_no_reply(self):
         # a false wake catches a piece of the room's conversation: no reply
