@@ -2,6 +2,7 @@
 setting to fix in Google's own words, says when ~/.jarvis_env was edited but
 not yet loaded, and /auth-check reports pass or fail."""
 import os
+import re
 import tempfile
 import time
 import types
@@ -93,12 +94,15 @@ class GoogleAuthCheck(unittest.TestCase):
 
     def test_token_from_another_client(self):
         self.google_says(400, "unauthorized_client", "Unauthorized")
-        self.assertIn("issued to a different OAuth client", self.check())
+        reason = self.check()
+        self.assertIn("issued to a different OAuth client", reason)
+        self.assertIn("sign in again, on the Pi: `python3 /", reason)
 
     def test_expired_token(self):
         self.google_says(400, "invalid_grant", "Token has been expired or revoked.")
         reason = self.check()
-        self.assertIn("a NEW token is needed", reason)
+        script = re.search(r"sign in again, on the Pi: `python3 (/\S+)`", reason)[1]
+        self.assertTrue(os.path.exists(script), "a command to paste, from any folder")
         self.assertIn("Token has been expired or revoked.", reason)
 
     def test_null_description_is_not_a_network_error(self):

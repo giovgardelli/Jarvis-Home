@@ -36,13 +36,16 @@ def send_message(chat_id, text):
 ENV_FILE = os.path.expanduser("~/.jarvis_env")
 STARTED_AT = time.time()
 
+GOOGLE_SIGN_IN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "andy_mann", "get_token.py")
+
 
 def _explain_google_error(status, err, desc):
     """Which setting to fix for a token-endpoint error, followed by Google's
     own words. invalid_client covers two different faults (a client ID Google
     doesn't know, or the wrong secret); only the description tells them apart."""
+    sign_in = f"sign in again, on the Pi: `python3 {GOOGLE_SIGN_IN}`"
     if err == "invalid_grant":
-        hint = "the refresh token is expired or revoked — a NEW token is needed"
+        hint = f"the refresh token is expired or revoked — {sign_in}"
     elif err == "invalid_client" and "not found" in desc.lower():
         hint = ("Google doesn't recognise `GOOGLE_CLIENT_ID` — the OAuth client was deleted, "
                 "is mistyped, or belongs to another Google Cloud project")
@@ -51,8 +54,7 @@ def _explain_google_error(status, err, desc):
     elif err == "invalid_client":
         hint = "Google rejected the client — check `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`"
     elif err == "unauthorized_client":
-        hint = ("the refresh token was issued to a different OAuth client — take all three "
-                "`GOOGLE_*` values from the same token.json")
+        hint = f"the refresh token was issued to a different OAuth client — {sign_in}"
     elif err == "invalid_request":
         hint = "malformed request — usually a blank/garbled env var, NOT a real expiry"
     elif status >= 500:

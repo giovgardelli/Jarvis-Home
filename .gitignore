@@ -1,5 +1,8 @@
 # secrets — never commit
 .env
+.env.*
+!.env.example
+.jarvis_env*
 token.json
 credentials.json
 

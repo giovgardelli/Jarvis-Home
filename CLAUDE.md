@@ -54,6 +54,14 @@ See README.md for the architecture and docs/ for guides.
   nightly at 3:30am from an inbox that is then deleted; secrets are filtered in
   code. The background voice guess only files facts — it must never gate or
   change an answer.
+- What Jarvis may do with Google is the list in `agents/andy_mann/get_token.py`
+  (`ASKS_FOR`): keep it as short as the code allows. A change to it only counts
+  once people have signed in again on their Pi — call it out in the change. The
+  sign-in scripts save the keys themselves and never show them
+  (`jarvis_core/sign_in.py`).
+- `deploy/security_check.py` only reads, never shows a key and imports nothing
+  from the repo. Its version lists (and `LIST_DATE`) come from the public
+  database of known flaws (osv.dev): refresh them when you touch it.
 - `~/.jarvis_env` lines that a script writes use `export VAR=...`, so they
   reach a service whether it loads the file with `set -a` or plain `source`;
   docs show them that way too. The agents' `.env` files are read by systemd: no
