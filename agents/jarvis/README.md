@@ -49,7 +49,8 @@ systemctl --user restart jarvis 'jarvis-*'
 curl -s localhost:5006/auth-check   # {"status": "ok"}, or "failed" with the reason
 ```
 
-A new token: [docs/setup.md](../../docs/setup.md), step 3.
+A new key: `python3 agents/andy_mann/get_token.py` on the Pi
+([docs/setup.md](../../docs/setup.md), step 3).
 
 ## Files
 

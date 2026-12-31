@@ -82,15 +82,20 @@ Google's support for remote control in 2025.
 4. **Name the thermostats** in the Nest app the way you say them ("Upstairs",
    "Downstairs"), or map them with `NEST_ZONES` in `.env`
    (`upstairs=Hallway, downstairs=Living Room`).
-5. On a computer with a browser:
+5. On the Pi, from the repo's folder:
    ```bash
-   python agents/ray_mote/get_token.py
+   python3 agents/ray_mote/get_token.py
    ```
-   Sign in, **allow both thermostats**, and paste back the google.com address
-   you land on. It prints the thermostats it can see and the lines for `.env`.
-6. `cp .env.example .env`, paste those lines in, then `bash deploy/pi_deploy.sh`.
+   It asks for the project id and the OAuth client's id and secret. Open its
+   link on the computer you're at, sign in, **allow both thermostats**, and paste
+   back the google.com address you land on. It lists the thermostats it can see
+   and saves the link in `agents/ray_mote/.env`.
+6. `bash deploy/pi_deploy.sh`. The optional settings are in `.env.example`.
 
 Check: "Hey Jarvis, what's the thermostat set to?"
+
+**"I couldn't sign in to Nest"?** Run step 5 again: this time it only asks you to
+sign in. Then `systemctl --user restart jarvis-ray_mote`.
 
 ## With Jarvis
 
@@ -111,5 +116,5 @@ add one, fill the Telegram lines in `.env` ([setup.md §4](../../docs/setup.md#4
 ## Files
 
 `agent.py` (understanding requests, limits, replies) · `nest.py` (Google
-Smart Device Management API, Fahrenheit ↔ Celsius) · `get_token.py` (one-time
-account link) · `main.py` (`/jarvis` endpoint + optional Telegram) · `pi_run.py`
+Smart Device Management API, Fahrenheit ↔ Celsius) · `get_token.py` (the
+link to the Nest account) · `main.py` (`/jarvis` endpoint + optional Telegram) · `pi_run.py`

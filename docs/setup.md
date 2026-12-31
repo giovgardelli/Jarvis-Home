@@ -38,30 +38,30 @@ cd ~/jarvis-home
 
 ## 3. Google Sheets and Calendar access (one OAuth client for everything)
 
-1. In Google Cloud Console, create a project and **enable** the Google Sheets,
-   Google Drive and Google Calendar APIs.
+1. In Google Cloud Console, create a project and **enable** the Google Sheets
+   and Google Calendar APIs.
 2. Configure the **OAuth consent screen** (External; add yourself as a test
    user), then set its publishing status to **In production**. *Apps left in
    "Testing" get refresh tokens that expire after 7 days*, which silently breaks
    every Sheets agent a week later. (Unverified is fine for personal use; you'll
    click through a warning once.)
-3. Create an **OAuth client ID** of type *Desktop app* and download it as
-   `credentials.json`.
-4. On a computer with a browser (not the headless Pi):
+3. Create an **OAuth client ID** of type *Desktop app*. Its client ID and client
+   secret go into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in step 5.
+4. Once they're there, sign in, on the Pi:
    ```bash
-   pip install google-auth-oauthlib
-   python agents/andy_mann/get_token.py     # with credentials.json in the current folder
+   python3 agents/andy_mann/get_token.py
    ```
-   Sign in with the Google account that owns your sheets and calendar. This
-   writes `token.json`.
-5. Copy `client_id`, `client_secret` and `refresh_token` from `token.json`
-   into `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`
-   in step 5. Then delete `token.json` and `credentials.json` from that computer
-   or store them somewhere safe.
+   It asks Google for two things only: to read and change your Google Sheets,
+   and to read your calendar. Open its link on the computer you're at, sign in
+   with the account that owns them, tick both boxes, and paste back the address
+   you land on. The script tries the key on both, says so if Google gave more
+   than that, and puts it straight into `~/.jarvis_env` (`GOOGLE_REFRESH_TOKEN`)
+   without showing it.
 
-The central service checks this token every morning (6:30) and messages you
-on Telegram if it stops working: which setting to fix, followed by Google's own
-words (e.g. "The OAuth client was not found." means `GOOGLE_CLIENT_ID` is wrong).
+The central service checks this key every morning (6:30) and messages you
+on Telegram if it stops working: what to do, followed by Google's own words
+(e.g. "The OAuth client was not found." means `GOOGLE_CLIENT_ID` is wrong). For
+a new key, run the same script: it switches off the one it replaces.
 Services read `~/.jarvis_env` only when they start, so after changing it run
 `systemctl --user restart jarvis 'jarvis-*'` (the alert reminds you if you
 haven't), then check straight away with `curl -s localhost:5006/auth-check`.
@@ -83,6 +83,7 @@ Bots use long-polling, so there's nothing to expose to the internet.
 ```bash
 cp deploy/jarvis_env.example ~/.jarvis_env && chmod 600 ~/.jarvis_env
 nano ~/.jarvis_env                                  # shared keys
+python3 agents/andy_mann/get_token.py               # sign in to Google (step 3)
 
 for a in andy_mann drew_parture shawn_ping will_due miles_ahead ray_mote jarvis; do
   cp agents/$a/.env.example agents/$a/.env && chmod 600 agents/$a/.env
@@ -97,7 +98,8 @@ Two rules, or a setting silently does nothing:
   (`KEY=abc # my key` makes the comment part of the key).
 
 If you edit secrets on another computer, `deploy/push_secrets_from_windows.sh`
-copies the `.env` files to the Pi over ssh.
+copies the agents' `.env` files to the Pi over ssh. They replace the ones there:
+don't keep a `ray_mote/.env` on that computer, or an old Nest link comes back.
 
 Then make it yours — names in `household.json`, timezone in `~/.jarvis_env`
 (`JARVIS_TIMEZONE`). See [customizing.md](customizing.md).
@@ -216,7 +218,7 @@ changed, and when.
 | Every request: "Sorry, I didn't manage to process that" | `journalctl --user -u jarvis -n 50` for `[Router] Haiku routing error` — check `ANTHROPIC_API_KEY` |
 | `journalctl --user`: "No journal files were found" | Logs are in memory only — see "Logs and reboots" above |
 | Sheets agents stop working after a week | OAuth app still in "Testing" — see step 3 |
-| Telegram: "⚠️ Google auth check failed" | The alert names the setting to fix. After editing `~/.jarvis_env`, restart the services, then `curl -s localhost:5006/auth-check` — see step 3 |
+| Telegram: "⚠️ Google auth check failed" | The alert says what to do. After a change to `~/.jarvis_env`, restart the services, then `curl -s localhost:5006/auth-check` — see step 3 |
 | No sound | `aplay -l`, then set `JARVIS_AUDIO_OUT` (e.g. `hw:1,0`) |
 | "Audio device not found" | `arecord -l`, then set `JARVIS_MIC_NAME` to part of the mic's name |
 | Jarvis wakes up to the TV | Raise `WAKEWORD_THRESHOLD` (0.6) in `jarvis-pi.py`, or move the mic |

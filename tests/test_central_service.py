@@ -152,7 +152,7 @@ class CentralService(unittest.TestCase):
     def test_google_alerts_only_when_there_is_something_to_fix(self):
         for status in (200, 503, 429, None):     # fine, outage, too busy, no network
             self.assertEqual(self.google_answers(status), [], status)
-        self.assertIn("a NEW token is needed", self.google_answers(400, "invalid_grant")[0])
+        self.assertIn("sign in again, on the Pi", self.google_answers(400, "invalid_grant")[0])
 
 
 if __name__ == "__main__":

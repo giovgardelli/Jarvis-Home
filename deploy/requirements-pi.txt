@@ -5,9 +5,8 @@ requests
 python-dotenv
 pytz
 apscheduler
-gspread
+gspread>=5.11.1   # 5.11.0 goes to Google Drive to open a sheet, and Jarvis's key doesn't open Drive
 google-auth
-google-auth-oauthlib
 google-auth-httplib2
 google-api-python-client
 google-genai

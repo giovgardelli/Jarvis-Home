@@ -12,7 +12,7 @@ export JARVIS_SECRET=                # any long random string; agents only accep
 # Google (Sheets + Calendar) — one OAuth client for all agents; see docs/setup.md
 export GOOGLE_CLIENT_ID=
 export GOOGLE_CLIENT_SECRET=
-export GOOGLE_REFRESH_TOKEN=
+export GOOGLE_REFRESH_TOKEN=         # filled in by agents/andy_mann/get_token.py
 
 # ── Voice assistant (jarvis-pi.py) ───────────────────────────────────────────
 export DEEPGRAM_API_KEY=             # speech-to-text

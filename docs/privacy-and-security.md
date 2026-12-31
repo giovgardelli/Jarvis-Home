@@ -70,6 +70,10 @@ messages are stripped of bot tokens and API keys before they're logged.
 to repeat rather than assuming it's you. If routing fails, Jarvis says so
 rather than pretending the request went through.
 
+**8. The Google key opens only what Jarvis uses.** It can read and change your
+Google Sheets and read your calendar. It can't open the rest of your Drive, your
+mail or your photos. It does open *all* your Sheets, not just Jarvis's.
+
 ## Why gate personal information by voice
 
 A kitchen speaker is a shared device in a shared room. Guests, a visiting
@@ -152,6 +156,24 @@ list of known flaws has a date, and ages with it.
 | Bluetooth is on | `sudo systemctl disable --now bluetooth`, unless a Bluetooth device is connected to the Pi |
 | There is an extra driver | If that device is gone, remove it: `dkms status` shows its version, then `sudo dkms remove <name>/<version> --all` |
 | The GitHub key opens all your repos | On GitHub, make a fine-grained token for this repository only, with *Contents: Read-only*. Whoever gets into the Pi then can't change your other projects |
+
+### The Google key
+
+A key from the old way of signing in (on a computer, with a `credentials.json`)
+also opens the rest of your Google Drive: to read, change and delete. Whoever
+gets into the Pi gets that too. For a smaller one, on the Pi, from the repo's
+folder:
+
+```bash
+python3 agents/andy_mann/get_token.py
+```
+
+It switches the old key off, so that copies of it open nothing, and has you sign
+in again. That takes a few minutes, and Jarvis can't reach the lists and the
+calendar meanwhile. Google switches off everything an app may do at once: the
+link to your Nest thermostats can go too, and then the script says how to make
+it again. What each app may do with your account, and the button to take it
+away: [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
 ### Jarvis's libraries
 

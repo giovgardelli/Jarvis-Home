@@ -76,7 +76,7 @@ replies, web questions — and how to keep more of it local is covered in
 | Path | What it is |
 |---|---|
 | `jarvis-pi.py` | Voice loop |
-| `jarvis_core/` | Shared code: router, agent registry, household, Telegram poller and sender (`service.py`), Google auth, the hour-old copy of each Google Sheet (`sheet_cache.py`), task lists in writing and out loud (`task_list.py`), what Claude asks to change in a list, and saying what was changed (`commands.py`), reading flights from the calendar (`flight_calendar.py`), state, config |
+| `jarvis_core/` | Shared code: router, agent registry, household, Telegram poller and sender (`service.py`), Google auth and the sign-in scripts' shared part (`sign_in.py`), the hour-old copy of each Google Sheet (`sheet_cache.py`), task lists in writing and out loud (`task_list.py`), what Claude asks to change in a list, and saying what was changed (`commands.py`), reading flights from the calendar (`flight_calendar.py`), state, config |
 | `registry.json` | The agents: endpoints, routing hints, sensitivity tier |
 | `household.json` | Who lives here: names and spellings speech-to-text might produce |
 | `agents/<name>/` | One agent per folder, each a small Flask app + Telegram bot (`pi_run.py`) |
@@ -101,8 +101,12 @@ replies, web questions — and how to keep more of it local is covered in
   runs the fan of a Nest thermostat: "run the fan upstairs for 30 minutes",
   "turn off the fan". Requests with a password or a code in them no longer end up
   in the log files (older files: [docs/going-local.md](docs/going-local.md)).
-  `deploy/security_check.py` says what on the Pi is out of date or open ([Keeping it safe](docs/privacy-and-security.md#keeping-it-safe)).
-  *Updating an older copy:* `JARVIS_SECRET` in `~/.jarvis_env` can't be blank any more: the agents then refuse every
+  Jarvis's Google key opens your Sheets and calendar only, no longer all of
+  Drive, and `deploy/security_check.py` says what on the Pi is out of date or
+  open ([Keeping it safe](docs/privacy-and-security.md#keeping-it-safe)).
+  *Updating an older copy:* your Google key still opens all of Drive until you
+  [sign in again](docs/privacy-and-security.md#the-google-key). `JARVIS_SECRET`
+  in `~/.jarvis_env` can't be blank any more: the agents then refuse every
   request. Drew's Uber links and Telegram voice notes are gone, and a flight that
   only says where to ("Flight to Baltimore") has its fare tracked only if you set
   `USUAL_ROUTE` ([Miles Ahead](agents/miles_ahead/README.md)).

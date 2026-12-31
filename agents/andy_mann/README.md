@@ -75,5 +75,5 @@ done.
 ## Files
 
 `agent.py` · `sheets.py` · `weather.py`, `weather_triggers.py` (alerts) ·
-`scheduler.py` · `main.py` · `pi_run.py` · `get_token.py` (one-time Google
-OAuth helper used by every Sheets agent — see setup.md)
+`scheduler.py` · `main.py` · `pi_run.py` · `get_token.py` (the Google sign-in
+for every Sheets agent and the calendar: [docs/setup.md](../../docs/setup.md), step 3)
