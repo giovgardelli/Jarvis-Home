@@ -30,6 +30,10 @@ def load_service(agent, tabs):
 class Together(unittest.TestCase):
     def setUp(self):
         self.r = get_router()
+        # The router read the secret when it was loaded. Other tests may have changed it since.
+        secret = mock.patch.dict(os.environ, JARVIS_SECRET=self.r.JARVIS_SECRET)
+        secret.start()
+        self.addCleanup(secret.stop)
         from jarvis_core.config import today
         self.today = today()
         self.todo = FakeSheet(["ID", "Task", "Owner", "Priority", "Priority Score", "Added By", "Date Added", "Status"], [
