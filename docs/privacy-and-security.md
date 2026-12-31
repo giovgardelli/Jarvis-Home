@@ -125,6 +125,84 @@ shortcuts instead of an AI call (shopping list, flights, timers, "what are my
 priorities", explicit web searches), so a local routing model would only see
 what's left.
 
+## Keeping it safe
+
+New flaws are found every week in the software under Jarvis: the system, its
+kernel, Docker, the libraries. So look once a month, and when you read about a
+flaw in something you use, from the repo's folder:
+
+```bash
+python3 deploy/security_check.py
+```
+
+It only reads, and never shows a key. It says what is out of date (`UPDATE`),
+which settings to change (`FIX`), and what only you can judge (`LOOK`). Its
+list of known flaws has a date, and ages with it.
+
+| It says | What to do |
+|---|---|
+| The system, its kernel, Docker or the system's certificates are old | `sudo apt update`, `sudo apt full-upgrade`, `sudo reboot`. A new kernel only works after a restart, which stops everything on the Pi for a moment. If it asks about a settings file, Enter keeps yours. Leave `apt autoremove` until Jarvis hears and speaks as before: it deletes the previous kernel, your way back |
+| Jarvis's libraries or certificates are old | Upgrade the ones it names, not all of them: [below](#jarviss-libraries) |
+| Pi-hole is old | `cd ~/jarvis-home/pihole && ./pihole.sh update` |
+| Another container is old | In its folder: `docker compose pull --ignore-buildable`, `docker compose build --pull --no-cache`, `docker compose up -d`. Does its `docker-compose.yml` use `profiles`? Then write `docker compose --profile <name>` each time, or those parts are skipped |
+| Security updates don't install by themselves | [Below](#updates-that-install-by-themselves) |
+| Memory limits are off | Add `cgroup_enable=memory cgroup_memory=1` at the end of the only line in `/boot/firmware/cmdline.txt` and restart. A container gets its limit when it's made, so make it again: `docker compose up -d --force-recreate` in its folder |
+| SSH takes a password | [Below](#ssh-with-keys-only) |
+| Files with keys are open to every program | `chmod 600` on each file, `chmod 700` on each folder |
+| Bluetooth is on | `sudo systemctl disable --now bluetooth`, unless a Bluetooth device is connected to the Pi |
+| There is an extra driver | If that device is gone, remove it: `dkms status` shows its version, then `sudo dkms remove <name>/<version> --all` |
+| The GitHub key opens all your repos | On GitHub, make a fine-grained token for this repository only, with *Contents: Read-only*. Whoever gets into the Pi then can't change your other projects |
+
+### Jarvis's libraries
+
+There are two sets: `agents/venv` in the repo's folder for the agents, and
+`~/jarvis-env` for the voice. Write down what is there, then upgrade the
+libraries that the check names. A blanket upgrade could bring in a new
+generation of a library, one that Jarvis's code doesn't know yet.
+
+```bash
+agents/venv/bin/pip freeze > agents/venv/before.txt
+agents/venv/bin/pip install -U certifi          # the names from the check
+bash deploy/pi_deploy.sh
+```
+
+If something stops working, go back with `agents/venv/bin/pip install -r
+agents/venv/before.txt` and run `pi_deploy.sh` again.
+
+### Updates that install by themselves
+
+The standard settings only cover Debian's packages. The kernel comes from
+Raspberry Pi, so it has to be named:
+
+```bash
+sudo apt install -y unattended-upgrades
+sudo tee /etc/apt/apt.conf.d/52jarvis-updates > /dev/null <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Origins-Pattern:: "origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:15";
+EOF
+sudo unattended-upgrade --dry-run -v
+```
+
+"Allowed origins are" should name Raspberry Pi Foundation. Updates then install
+in the early morning. When one needs a restart, the Pi restarts at the next
+4:15 am; timers and alarms are kept. Docker and what runs in it stay yours to
+update.
+
+### SSH with keys only
+
+Put your computer's key on the Pi with `ssh-copy-id` (on Windows, add the line
+in `id_ed25519.pub` to the Pi's `~/.ssh/authorized_keys`). Check in a new window
+that `ssh` lets you in without asking for a password. Only then, with that
+window still open:
+
+```bash
+echo "PasswordAuthentication no" | sudo tee /etc/ssh/sshd_config.d/10-keys-only.conf
+sudo systemctl reload ssh
+```
+
 ## A checklist for your own install
 
 - [ ] `~/.jarvis_env` and every `.env` are `chmod 600` and not in git
@@ -135,4 +213,6 @@ what's left.
 - [ ] Decide which agents are `personal` in `registry.json`
 - [ ] If others use the room, consider enabling voice ID (with a decent mic)
 - [ ] Review the retention settings of each AI provider you use
-- [ ] Keep the Pi updated (`sudo apt update && sudo apt full-upgrade`)
+- [ ] Updates install by themselves, the kernel's included, and
+      `deploy/security_check.py` has nothing left to say ([Keeping it safe](#keeping-it-safe))
+- [ ] The router is up to date too: it's the door in front of the Pi

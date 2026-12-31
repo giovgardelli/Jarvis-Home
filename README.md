@@ -82,7 +82,7 @@ replies, web questions — and how to keep more of it local is covered in
 | `agents/<name>/` | One agent per folder, each a small Flask app + Telegram bot (`pi_run.py`) |
 | `music_player.py`, `stations.json` | Radio and AirPlay ducking; radio presets |
 | `timer_manager.py`, `led_controller.py`, `voice_id.py`, `enroll.py` | Voice-loop helpers |
-| `deploy/` | Pi setup script, requirements, settings template, voice service file |
+| `deploy/` | Pi setup script, security check, requirements, settings template, voice service file |
 | `pihole/` | Optional Pi-hole (network-wide ad blocking) in Docker, with its setup and health script |
 | `tests/` | Test suite — standard library only: `python3 -m unittest discover -s tests -b` |
 
@@ -101,11 +101,11 @@ replies, web questions — and how to keep more of it local is covered in
   runs the fan of a Nest thermostat: "run the fan upstairs for 30 minutes",
   "turn off the fan". Requests with a password or a code in them no longer end up
   in the log files (older files: [docs/going-local.md](docs/going-local.md)).
-  *Updating an older copy:* `JARVIS_SECRET` in `~/.jarvis_env` can't be blank any
-  more: the agents then refuse every request. Drew's Uber links and Telegram
-  voice notes are gone, and a flight that only says where to ("Flight to
-  Baltimore") has its fare tracked only if you set `USUAL_ROUTE`
-  ([Miles Ahead](agents/miles_ahead/README.md)).
+  `deploy/security_check.py` says what on the Pi is out of date or open ([Keeping it safe](docs/privacy-and-security.md#keeping-it-safe)).
+  *Updating an older copy:* `JARVIS_SECRET` in `~/.jarvis_env` can't be blank any more: the agents then refuse every
+  request. Drew's Uber links and Telegram voice notes are gone, and a flight that
+  only says where to ("Flight to Baltimore") has its fare tracked only if you set
+  `USUAL_ROUTE` ([Miles Ahead](agents/miles_ahead/README.md)).
 - **Nov 2026** — "1 done" from the morning brief ticks off the exact task, with
   no AI call in between. Agents' conversation memory resets each day, so an
   old message can't contradict today's data. The "on it" clips while Jarvis

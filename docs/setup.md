@@ -175,6 +175,9 @@ cd ~/jarvis-home && git pull && systemctl --user restart jarvis 'jarvis-*'
 # (re-run deploy/pi_deploy.sh when deploy/, requirements or registry.json changed;
 #  it restarts the agents and the voice loop)
 
+# once a month: is anything out of date, or open? It only reads
+python3 deploy/security_check.py          # what to do: privacy-and-security.md, "Keeping it safe"
+
 # logs
 journalctl --user -u jarvis -f            # voice loop
 journalctl --user -u jarvis-will_due -f   # an agent
