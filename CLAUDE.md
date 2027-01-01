@@ -61,7 +61,8 @@ See README.md for the architecture and docs/ for guides.
   (`jarvis_core/sign_in.py`).
 - `deploy/security_check.py` only reads, never shows a key and imports nothing
   from the repo. Its version lists (and `LIST_DATE`) come from the public
-  database of known flaws (osv.dev): refresh them when you touch it.
+  database of known flaws (osv.dev): refresh them when you touch it. People
+  install the versions it names, so check that Jarvis works with them.
 - `~/.jarvis_env` lines that a script writes use `export VAR=...`, so they
   reach a service whether it loads the file with `set -a` or plain `source`;
   docs show them that way too. The agents' `.env` files are read by systemd: no

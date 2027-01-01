@@ -30,7 +30,7 @@ import subprocess
 import time
 from datetime import date
 
-LIST_DATE = date(2026, 12, 31)
+LIST_DATE = date(2027, 1, 1)
 LIST_IS_OLD_AFTER_DAYS = 45
 
 # The first safe version. Where several lines of releases are looked after, the
@@ -41,18 +41,24 @@ CONTAINERD = "1.7.36 2.2.10 2.3.7 2.4.2"
 DOCKER = "29.10.2"
 CLOUDFLARED = "2026.12.2"
 PIHOLE = {"Core": "6.7", "Web": "6.6.2", "FTL": "6.9.1"}
+# pip and grpcio: their own lists of trusted certificates are fixed from there, like certifi's (BAD_ROOTS, below).
+# grpcio fixed some older lines too; one number is enough, because 1.84 fits wherever another 1.x does.
+# setuptools: the flaws fixed after 78.1.1 only concern macOS and Windows, and voice ID needs one below 82
+# (deploy/requirements-voice.txt).
 LIBRARIES = {
     "aiohttp": "3.14.4", "anyio": "4.14.2", "certifi": "2026.10.18", "cryptography": "50.0.0", "filelock": "4.3.0",
-    "flask": "3.1.3", "fsspec": "2026.6.0", "h11": "0.16.0", "h2": "4.4.1", "hpack": "4.2.0", "httpcore2": "2.10.0",
-    "httplib2": "0.32.0", "httpx2": "2.12.0", "idna": "3.15", "jinja2": "3.1.6", "marshmallow": "3.26.2 4.1.2",
-    "msgpack": "1.2.3", "oauthlib": "4.0.1", "pillow": "13.0.0", "pip": "26.2", "protobuf": "5.29.6 6.33.5",
-    "pyasn1": "0.6.5", "pyjwt": "2.15.0", "python-dotenv": "1.2.2", "python-multipart": "0.0.31",
-    "requests": "2.33.0", "setuptools": "83.0.0", "starlette": "1.3.1", "torch": "2.10.0", "urllib3": "2.8.0",
-    "werkzeug": "3.1.9", "wheel": "0.46.2",
+    "flask": "3.1.3", "fsspec": "2026.6.0", "grpcio": "1.84.1", "h11": "0.16.0", "h2": "4.4.1", "hpack": "4.2.0",
+    "httpcore2": "2.10.0", "httplib2": "0.32.0", "httpx2": "2.12.0", "idna": "3.15", "jinja2": "3.1.6",
+    "marshmallow": "3.26.2 4.1.2", "msgpack": "1.2.3", "oauthlib": "4.0.1", "pillow": "13.0.0", "pip": "26.2.2",
+    "protobuf": "5.29.6 6.33.5", "pyasn1": "0.6.5", "pyjwt": "2.15.0", "python-dotenv": "1.2.2",
+    "python-multipart": "0.0.31", "requests": "2.33.0", "setuptools": "78.1.1", "starlette": "1.3.1",
+    "torch": "2.10.0", "urllib3": "2.8.0", "werkzeug": "3.1.9", "wheel": "0.46.2",
 }
-# October 2026: the private keys of eight certificate issuers under this root turned out to be guessable. To a program
-# that still trusts it, whoever sits between the Pi and the internet can pose as any website.
-BAD_ROOT = "emSign ECC Root CA - G3"
+# What an image is built with. Nothing uses it once the container runs, and every rebuild brings it back.
+BUILD_TOOLS = {"pip", "setuptools", "wheel"}
+# October 2026: the private keys of eight certificate issuers turned out to be guessable. Both of these roots vouch for
+# them, so to a program that still trusts either, whoever sits between the Pi and the internet can pose as any website.
+BAD_ROOTS = (b"emSign ECC Root CA - G3", b"AAA Certificate Services")
 # The lists that libraries bring along and use. Not httplib2's cacerts.txt: with certifi there, it uses certifi's.
 CERTIFICATE_LISTS = {"cacert.pem", "roots.pem"}
 
@@ -180,7 +186,8 @@ def system():
 
     drivers = sorted({re.split(r"[/,]", line)[0] for line in (run("/usr/sbin/dkms", "status") or "").splitlines()})
     if drivers:
-        yield "LOOK", f"Extra driver, rebuilt with every new kernel: {', '.join(drivers)}. Remove it if that device is gone"
+        yield "LOOK", (f"Extra driver, rebuilt with every new kernel: {', '.join(drivers)}. "
+                       "Is that device gone? Then remove it before you update the system")
 
     where = run("git", "-C", REPO, "log", "-1", "--format=%h, %cs")
     if where:
@@ -190,7 +197,13 @@ def system():
 def trusts_bad_root(path):
     """Read from the certificates themselves: not every list has names beside them."""
     blocks = re.findall(r"-----BEGIN CERTIFICATE-----([\w+/=\s]+)-----END CERTIFICATE-----", read(path))
-    return any(BAD_ROOT.encode() in base64.b64decode(block) for block in blocks)
+    return any(root in base64.b64decode(block) for block in blocks for root in BAD_ROOTS)
+
+
+def library(path):
+    """Which library brought this list, by the name pip knows it by. Nothing for the system's."""
+    folder = path.rpartition("/site-packages/")[2].partition("/")[0]
+    return {"grpc": "grpcio"}.get(folder, folder)
 
 
 def certificates():
@@ -198,13 +211,18 @@ def certificates():
     lists = {"the system": [SYSTEM_CERTIFICATES] if os.path.exists(SYSTEM_CERTIFICATES) else []}
     for name, folder in PYTHONS.items():
         lists[name] = [f"{where}/{f}" for where, _, found in os.walk(folder) for f in found if f in CERTIFICATE_LISTS]
-    trusting = [name for name, paths in lists.items() if any(trusts_bad_root(path) for path in paths)]
-    unseen = [name for name, paths in lists.items() if not paths]
-    fine = [name for name in lists if name not in trusting + unseen]
+    trusting, fine, unseen = [], [], []
+    for name, paths in lists.items():
+        brought_by = sorted({library(path) for path in paths if trusts_bad_root(path)})
+        if brought_by:
+            trusting.append(f"{name} ({', '.join(brought_by)})" if any(brought_by) else name)
+        else:
+            (fine if paths else unseen).append(name)
+    forged = "Certificates forged with emSign's weak keys (October 2026)"
     if trusting:
-        yield "UPDATE", f"Issuers whose keys anyone can work out ({BAD_ROOT}) are still trusted by: {', '.join(trusting)}"
+        yield "UPDATE", f"{forged} still pass in: {', '.join(trusting)}"
     if fine:
-        yield "OK", f"Issuers whose keys anyone can work out ({BAD_ROOT}) are no longer trusted by: {', '.join(fine)}"
+        yield "OK", f"{forged} no longer pass in: {', '.join(fine)}"
     if unseen:
         yield "?", f"No list of trusted certificates found for: {', '.join(unseen)}"
 
@@ -213,11 +231,12 @@ ASK_PYTHON = ("import json; from importlib.metadata import distributions; "
               "print(json.dumps({d.metadata['Name']: d.version for d in distributions() if d.metadata['Name']}))")
 
 
-def libraries(name, answer):
+def libraries(name, answer, ignore=()):
     """answer: what ASK_PYTHON printed in that Python."""
     if not answer:
         return "?", f"{name}: its libraries couldn't be listed"
     installed = {re.sub(r"[-_.]+", "-", lib).lower(): version for lib, version in json.loads(answer).items()}
+    installed = {lib: version for lib, version in installed.items() if lib not in ignore}
     old = [f"{lib} {installed[lib]} -> {goal(installed[lib], safe)}" for lib, safe in LIBRARIES.items()
            if lib in installed and not is_safe(installed[lib], safe)]
     if old:
@@ -259,7 +278,7 @@ def containers():
             found = re.search(r"\d+\.\d+\.\d+", docker("exec", name, "cloudflared", "--version") or "")
             yield verdict(name, found.group() if found else "", CLOUDFLARED, note=note)
         else:
-            asks, text = libraries(name, docker("exec", name, "python", "-c", ASK_PYTHON))
+            asks, text = libraries(name, docker("exec", name, "python", "-c", ASK_PYTHON), ignore=BUILD_TOOLS)
             yield asks, text + note
 
     if "memory" not in read("/sys/fs/cgroup/cgroup.controllers").split():

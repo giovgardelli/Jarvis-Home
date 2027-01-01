@@ -34,6 +34,7 @@ def certificate(name):
 
 GOOD_LIST = "# Label: \"Some Root\"\n" + certificate("Some Root R1") + certificate("emSign Root CA - G1")
 BAD_LIST = GOOD_LIST + certificate("emSign ECC Root CA - G3")
+OTHER_BAD_LIST = GOOD_LIST + certificate("AAA Certificate Services")        # an older issuer that vouches for emSign's
 
 # What each command answers on the Pi that is out of date
 OLD = {
@@ -146,6 +147,13 @@ class Pi:
 
     others = ()
 
+    def voice_library_brings(self, path, certificates):
+        """A library of Jarvis's voice comes with its own list of trusted certificates."""
+        path = os.path.join(self.home, "jarvis-env/lib/python3.13/site-packages", path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(certificates)
+
     def run(self, *command):
         line = " ".join(command).replace(self.home, "HOME").replace(sc.ASK_PYTHON, "").strip()
         self.asked.append(line)
@@ -185,7 +193,9 @@ class Versions(unittest.TestCase):
                                    ("aiohttp", "3.9.5", False), ("aiohttp", "3.15.0", True), ("aiohttp", "4.0.0", True),
                                    ("protobuf", "4.25.8", False), ("protobuf", "5.29.6", True), ("protobuf", "6.31.0", False),
                                    ("protobuf", "7.0.0", True), ("marshmallow", "3.27.0", True), ("marshmallow", "4.0.0", False),
-                                   ("pillow", "13", True), ("cryptography", "50.0", True)):
+                                   ("pillow", "13", True), ("cryptography", "50.0", True), ("pip", "26.2", False),
+                                   ("pip", "26.2.2", True), ("grpcio", "1.84.0", False), ("grpcio", "1.84.1", True),
+                                   ("setuptools", "78.1.0", False), ("setuptools", "81.0.0", True)):
             with self.subTest(lib=lib, version=version):
                 self.assertEqual(sc.is_safe(version, sc.LIBRARIES[lib]), safe)
 
@@ -193,6 +203,12 @@ class Versions(unittest.TestCase):
         self.assertEqual(sc.goal("6.12.47", sc.KERNEL, same=2), "6.12.109")
         self.assertEqual(sc.goal("6.13.5", sc.KERNEL, same=2), "7.2.4")
         self.assertEqual(sc.goal("5.1", sc.LIBRARIES["protobuf"]), "5.29.6")
+
+    def test_voice_id_keeps_working(self):
+        """Its webrtcvad needs pkg_resources, which setuptools 82 removed. The check once asked for 83."""
+        self.assertLess(sc.numbers(sc.LIBRARIES["setuptools"]), (82,))
+        with open(os.path.join(ROOT, "deploy", "requirements-voice.txt")) as f:
+            self.assertRegex(f.read(), r"(?m)^setuptools<82\b")
 
     def test_the_lists_are_written_as_they_are_looked_up(self):
         for lib, versions in sc.LIBRARIES.items():
@@ -209,10 +225,11 @@ class Report(unittest.TestCase):
                 "UPDATE  Kernel 6.12.47+rpt-rpi-2712 has known flaws, fixed from 6.12.109",
                 "UPDATE  3 updates are waiting, among them containerd.io, linux-image-rpi-2712",
                 "FIX     Security updates don't install by themselves",
-                "LOOK    Extra driver, rebuilt with every new kernel: wm8960-soundcard. Remove it if that device is gone",
+                "LOOK    Extra driver, rebuilt with every new kernel: wm8960-soundcard. Is that device gone? Then remove it "
+                "before you update the system",
                 "OK      Jarvis's code: main at abc1234, 2026-12-01",
-                "UPDATE  Issuers whose keys anyone can work out (emSign ECC Root CA - G3) are still trusted by: the system, "
-                "Jarvis's agents, Jarvis's voice",
+                "UPDATE  Certificates forged with emSign's weak keys (October 2026) still pass in: the system, "
+                "Jarvis's agents (certifi), Jarvis's voice (certifi)",
                 "UPDATE  Jarvis's agents: 2 of 4 libraries have known flaws: certifi 2026.7.4 -> 2026.10.18, "
                 "python-dotenv 1.1.0 -> 1.2.2",
                 "OK      Jarvis's voice: 3 libraries, none with a flaw on the list",
@@ -316,6 +333,29 @@ class Report(unittest.TestCase):
             self.assertIn("  ?       " + line, text)
         self.assertNotIn("broke off", text)
 
+    def test_it_names_the_library_whose_certificates_are_old(self):
+        pi = fine_pi(self)
+        pi.voice_library_brings("grpc/_cython/_credentials/roots.pem", BAD_LIST)
+        pi.voice_library_brings("pip/_vendor/certifi/cacert.pem", BAD_LIST)
+        text = pi.report()
+        forged = "Certificates forged with emSign's weak keys (October 2026)"
+        self.assertIn(f"UPDATE  {forged} still pass in: Jarvis's voice (grpcio, pip)\n", text)
+        self.assertIn(f"OK      {forged} no longer pass in: the system, Jarvis's agents\n", text)
+
+    def test_a_list_without_emsign_can_still_let_it_in(self):
+        pi = fine_pi(self)
+        pi.voice_library_brings("grpc/_cython/_credentials/roots.pem", OTHER_BAD_LIST)
+        self.assertIn("still pass in: Jarvis's voice (grpcio)\n", pi.report())
+
+    def test_what_an_image_was_built_with_is_no_alarm(self):
+        """Its own pip comes back with every rebuild. Jarvis's pip is another matter: it fetches the updates."""
+        tools = {"pip": "25.0.1", "setuptools": "70.0.0", "wheel": "0.45.1"}
+        text = fine_pi(self, **{"docker exec site-web-1 python -c": json.dumps({"starlette": "1.11.2", "PyJWT": "2.15.1", **tools}),
+                                "HOME/jarvis-env/bin/python -c": json.dumps({"numpy": "2.3.1", **tools})}).report()
+        self.assertIn("OK      site-web-1: 2 libraries, none with a flaw on the list", text)
+        self.assertIn("UPDATE  Jarvis's voice: 3 of 4 libraries have known flaws: pip 25.0.1 -> 26.2.2, "
+                      "setuptools 70.0.0 -> 78.1.1, wheel 0.45.1 -> 0.46.2\n", text)
+
     def test_a_list_that_no_program_uses_is_no_alarm(self):
         pi = fine_pi(self)
         folder = os.path.join(pi.home, "jarvis-home/agents/venv/lib/python3.13/site-packages/httplib2")
@@ -337,7 +377,7 @@ class Report(unittest.TestCase):
         pi = fine_pi(self)
         self.assertNotIn("Its list of known flaws", pi.report())
         with mock.patch.object(sc, "date", Later):
-            self.assertIn("LOOK    Its list of known flaws is from Dec 31, 2026: git pull may bring a newer one", pi.report())
+            self.assertIn(f"LOOK    Its list of known flaws is from {sc.LIST_DATE:%b %d, %Y}: git pull may bring a newer one", pi.report())
 
     def test_it_runs_on_its_own(self):
         """As its own program, on a computer where none of the commands is found."""
