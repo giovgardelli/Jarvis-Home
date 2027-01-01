@@ -48,11 +48,13 @@ class Again(Exception):
 
 def switch_off(old, works):
     """The key Jarvis has now. Google switches off everything an app may do at
-    once, a new key included, so the old one goes before the new one is made."""
+    once, a new key included, so the old one goes before the new one is made. A
+    sign-in from before that moment may be lost too, but the link stays good."""
     if works:
         input("   Any other page is fine, also a warning that the app isn't verified (it's\n"
-              "   yours). Press Enter to switch off the key Jarvis has now. Until you finish,\n"
-              "   Jarvis can't reach your sheets and calendar: a few minutes. ")
+              "   yours). Press Enter here to switch off the key Jarvis has now. Until you\n"
+              "   finish, Jarvis can't reach your sheets and calendar: a few minutes.\n\n"
+              "   Signed in already? Press Enter, and sign in again with the same link. ")
     off, answer = ask(REVOKE, {"token": old})
     if not off and answer.get("error") != "invalid_token":      # invalid: it had stopped working already
         raise SystemExit(f"\nNothing has changed: Google didn't switch off the old key. It says: {said(answer)}")
@@ -66,7 +68,7 @@ def sign_in(client, old, works):
         "client_id": client["client_id"], "redirect_uri": BACK, "response_type": "code",
         "scope": " ".join(ASKS_FOR), "access_type": "offline", "prompt": "consent", "state": state})
     print(f"""
-1. Open this link on the computer you're at:
+1. Open this link on the computer you're at{", but don't sign in yet" if old and works else ""}:
 
 {link}
 
@@ -75,12 +77,12 @@ def sign_in(client, old, works):
 """)
     if old:
         switch_off(old, works)
-    print(f"""2. Sign in on that page, with the Google account that has Jarvis's spreadsheet
-   and your calendar, and tick every box. If Google hasn't verified the app
-   (it's yours): Advanced, then "Go to ...".
+    print(f"""2. Now sign in on that page, with the Google account that has Jarvis's
+   spreadsheet and your calendar, and tick every box. If Google hasn't verified
+   the app (it's yours): Advanced, then "Go to ...".
 
-3. You end on a page that doesn't open. That's right. Copy its whole address:
-   it starts with {BACK}
+3. You end on an error page: "This site can't be reached". That's right, nothing
+   is broken. Copy that page's whole address: it starts with {BACK}
 """)
     back = pasted(lambda fields: fields.get("state") == state)
     if "code" not in back:

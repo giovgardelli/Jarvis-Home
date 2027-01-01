@@ -50,6 +50,7 @@ class Google:
                 return 400, {"error": "invalid_token"}
             for gone in self.switches_off:
                 self.keys.pop(gone, None)
+            self.codes.clear()                  # at worst, sign-ins that aren't finished go too
             return 200, {}
         if kind == "token":
             if self.apps.get(form["client_id"]) != form["client_secret"]:
@@ -207,6 +208,7 @@ class SheetsAndCalendar(AtTheKeyboard):
         self.assertRegex(self.read(".jarvis_env"), r"\nexport GOOGLE_REFRESH_TOKEN=1//0new-key-\d+\n$")
         self.assertNotIn("/revoke", self.google.calls)
         self.assertNotIn("old key", said)
+        self.assertNotIn("don't sign in yet", said)
 
     def test_the_example_file_filled_in(self):
         """An empty line, as in deploy/jarvis_env.example, is filled in and not doubled."""
@@ -231,6 +233,32 @@ class SheetsAndCalendar(AtTheKeyboard):
         self.assertIn('Google says "Access blocked"? Stop with Ctrl+C', said)
         self.assertEqual(self.read(".jarvis_env"), before)
         self.assertIn(OLD, self.google.keys)
+
+    def signs_in_too_early(self):
+        """Someone who went on to the last page before pressing Enter."""
+        self.early = self.signs_in()()
+        return ""
+
+    def test_someone_who_signs_in_before_the_old_key_is_off(self):
+        """It happened the first time on a real Pi: the link was open, so why wait?"""
+        said, ended = self.run_it(self.signs_in_too_early, self.signs_in())
+        self.assertIsNone(ended)
+        before, after = said.split("The old key is off")
+        self.assertIn("but don't sign in yet", before)
+        self.assertIn("Signed in already? Press Enter, and sign in again with the same link.", before)
+        self.assertNotIn("Once more", after)
+        self.assertIn(self.new_key(), self.read(".jarvis_env"))
+
+    def test_the_address_of_a_sign_in_that_came_too_early(self):
+        said, ended = self.run_it(self.signs_in_too_early, lambda: self.early, self.signs_in())
+        self.assertIsNone(ended)
+        self.assertIn("Malformed auth code.\nOnce more, please:", said)
+        self.assertIn(self.new_key(), self.read(".jarvis_env"))
+
+    def test_the_error_page_at_the_end_is_announced(self):
+        said, _ = self.run_it("", self.signs_in())
+        self.assertLess(said.index("This site can't be reached"), said.index("Paste it here"))
+        self.assertIn("nothing\n   is broken", said)
 
     def test_wrong_settings_stop_it_before_the_old_key_goes(self):
         self.write(".jarvis_env", self.read(".jarvis_env").replace(CLIENT[1], "GOCSPX-typo"))
