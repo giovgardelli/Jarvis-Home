@@ -54,9 +54,10 @@ cd ~/jarvis-home
    It asks Google for two things only: to read and change your Google Sheets,
    and to read your calendar. Open its link on the computer you're at, sign in
    with the account that owns them, tick both boxes, and paste back the address
-   you land on. The script tries the key on both, says so if Google gave more
-   than that, and puts it straight into `~/.jarvis_env` (`GOOGLE_REFRESH_TOKEN`)
-   without showing it.
+   of the page you land on. That page doesn't open ("This site can't be
+   reached"), and it doesn't have to: the address is all the script needs. It
+   tries the key on both, says so if Google gave more than that, and puts it
+   straight into `~/.jarvis_env` (`GOOGLE_REFRESH_TOKEN`) without showing it.
 
 The central service checks this key every morning (6:30) and messages you
 on Telegram if it stops working: what to do, followed by Google's own words
