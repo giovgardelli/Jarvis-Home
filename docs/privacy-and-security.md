@@ -145,16 +145,17 @@ list of known flaws has a date, and ages with it.
 
 | It says | What to do |
 |---|---|
+| There is an extra driver | Do this before you update the system: a driver that can't be rebuilt for the new kernel stops that update halfway. If its device is gone, remove it: `sudo dkms status` shows its version, then `sudo dkms remove <name>/<version> --all` |
 | The system, its kernel, Docker or the system's certificates are old | `sudo apt update`, `sudo apt full-upgrade`, `sudo reboot`. A new kernel only works after a restart, which stops everything on the Pi for a moment. If it asks about a settings file, Enter keeps yours. Leave `apt autoremove` until Jarvis hears and speaks as before: it deletes the previous kernel, your way back |
-| Jarvis's libraries or certificates are old | Upgrade the ones it names, not all of them: [below](#jarviss-libraries) |
+| Jarvis's libraries or certificates are old | Install the versions it names, not the newest: [below](#jarviss-libraries) |
 | Pi-hole is old | `cd ~/jarvis-home/pihole && ./pihole.sh update` |
 | Another container is old | In its folder: `docker compose pull --ignore-buildable`, `docker compose build --pull --no-cache`, `docker compose up -d`. Does its `docker-compose.yml` use `profiles`? Then write `docker compose --profile <name>` each time, or those parts are skipped |
 | Security updates don't install by themselves | [Below](#updates-that-install-by-themselves) |
 | Memory limits are off | Add `cgroup_enable=memory cgroup_memory=1` at the end of the only line in `/boot/firmware/cmdline.txt` and restart. A container gets its limit when it's made, so make it again: `docker compose up -d --force-recreate` in its folder |
 | SSH takes a password | [Below](#ssh-with-keys-only) |
 | Files with keys are open to every program | `chmod 600` on each file, `chmod 700` on each folder |
+| Port 111 (rpcbind) answers | It's a helper for network drives (NFS). If the Pi uses none: `sudo systemctl disable --now rpcbind.socket rpcbind.service` |
 | Bluetooth is on | `sudo systemctl disable --now bluetooth`, unless a Bluetooth device is connected to the Pi |
-| There is an extra driver | If that device is gone, remove it: `dkms status` shows its version, then `sudo dkms remove <name>/<version> --all` |
 | The GitHub key opens all your repos | On GitHub, make a fine-grained token for this repository only, with *Contents: Read-only*. Whoever gets into the Pi then can't change your other projects |
 
 ### The Google key
@@ -178,18 +179,25 @@ away: [myaccount.google.com/permissions](https://myaccount.google.com/permission
 ### Jarvis's libraries
 
 There are two sets: `agents/venv` in the repo's folder for the agents, and
-`~/jarvis-env` for the voice. Write down what is there, then upgrade the
-libraries that the check names. A blanket upgrade could bring in a new
-generation of a library, one that Jarvis's code doesn't know yet.
+`~/jarvis-env` for the voice. Write down what is there, then install the
+versions that the check names, not the newest: a new generation of a library
+can leave out something that Jarvis needs. (`setuptools` 82 did. Voice ID only
+works with an older one.)
 
 ```bash
 agents/venv/bin/pip freeze > agents/venv/before.txt
-agents/venv/bin/pip install -U certifi          # the names from the check
+agents/venv/bin/pip install certifi==2026.10.18        # each one it names, with the version after the arrow
 bash deploy/pi_deploy.sh
 ```
 
 If something stops working, go back with `agents/venv/bin/pip install -r
 agents/venv/before.txt` and run `pi_deploy.sh` again.
+
+For the voice, use `~/jarvis-env` instead, and `systemctl --user restart jarvis`
+in place of `pi_deploy.sh`.
+
+The line about certificates names, in brackets, the libraries that bring their
+own list of whom to trust. Updating those libraries updates the list.
 
 ### Updates that install by themselves
 

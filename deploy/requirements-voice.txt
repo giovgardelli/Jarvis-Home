@@ -9,6 +9,7 @@ openwakeword
 deepgram-sdk>=3,<4
 elevenlabs
 resemblyzer
+setuptools<82   # voice ID (resemblyzer's webrtcvad) needs pkg_resources, which 82 removed
 soundfile
 apscheduler
 pytz
